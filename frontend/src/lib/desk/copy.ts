@@ -754,6 +754,8 @@ export interface SinceLine {
   tag: string
   text: string
   levels: string
+  /** The desk items the line covers: 1, or the fire states / quakes a shared line names. */
+  items: number
 }
 
 /** The level change of several moves as evidence: "Level 2 → 1", or "levels vary". */
@@ -772,7 +774,7 @@ function groupLevels(ms: Movement[]): string {
 }
 
 /** Several fire states or quakes with the same kind of change, as one line (the roundup rule). */
-function groupLine(ms: Movement[], es: DeskEntry[]): Omit<SinceLine, 'key' | 'kind'> {
+function groupLine(ms: Movement[], es: DeskEntry[]): Omit<SinceLine, 'key' | 'kind' | 'items'> {
   const kind = ms[0].kind
   const n = es.length
   if (ms[0].category === 'fire') {
@@ -815,10 +817,19 @@ export function sinceLines(entries: DeskEntry[], ctx: CopyContext): SinceLine[] 
         ? moves.filter((x) => x.category === m.category && x.kind === m.kind)
         : [m]
     for (const x of same) done.add(x.itemId)
-    if (same.length >= 2) out.push({ key: `${m.category}:${m.kind}`, kind: m.kind, ...groupLine(same, same.map(entryOf)) })
-    else out.push({ key: m.itemId, kind: m.kind, ...movementLine(m, entryOf(m), ctx) })
+    if (same.length >= 2) out.push({ key: `${m.category}:${m.kind}`, kind: m.kind, items: same.length, ...groupLine(same, same.map(entryOf)) })
+    else out.push({ key: m.itemId, kind: m.kind, items: 1, ...movementLine(m, entryOf(m), ctx) })
   }
   return out
+}
+
+/**
+ * The folded closed lines' summary, "3 items": desk items, as the counts beside the headline
+ * count them, not lines (two fire states that share a line are two items).
+ */
+export function closedFold(closed: SinceLine[]): string {
+  const n = closed.reduce((sum, l) => sum + l.items, 0)
+  return `${n} ${n === 1 ? 'item' : 'items'}`
 }
 
 // --- the page headline ---------------------------------------------------------------

@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { sinceYesterday } from './changes'
-import { copyContext, cycloneName, itemCopy, pageHeadline, quakeMemberLine, sinceLines } from './copy'
+import { closedFold, copyContext, cycloneName, itemCopy, pageHeadline, quakeMemberLine, sinceLines } from './copy'
 import { deskEntries } from './entries'
+import { changeCounts } from './headline'
 import type { ChangeWindow, EditionData } from './types'
 import { placeOf, placeText } from './where'
 import {
@@ -20,15 +21,24 @@ import e17 from './__fixtures__/edition-17.json'
 import e19 from './__fixtures__/edition-19.json'
 import e25 from './__fixtures__/edition-25.json'
 import e26 from './__fixtures__/edition-26.json'
+import e111 from './__fixtures__/edition-111.json'
 import w14 from './__fixtures__/window-14.json'
 import w17 from './__fixtures__/window-17.json'
 import w19 from './__fixtures__/window-19.json'
 import w25 from './__fixtures__/window-25.json'
 import w26 from './__fixtures__/window-26.json'
+import w111 from './__fixtures__/window-111.json'
 
 // The copy for real editions, held to the letter (docs/style-guide.md). Every
 // line comes from the edition's own data, so these are also the archive's words.
-const fixtures = { 14: [e14, w14], 17: [e17, w17], 19: [e19, w19], 25: [e25, w25], 26: [e26, w26] } as unknown as Record<
+const fixtures = {
+  14: [e14, w14],
+  17: [e17, w17],
+  19: [e19, w19],
+  25: [e25, w25],
+  26: [e26, w26],
+  111: [e111, w111],
+} as unknown as Record<
   number,
   [EditionData, ChangeWindow]
 >
@@ -171,6 +181,29 @@ describe('edition 17 (Sun 25 Oct, 14:30 IST)', () => {
       tag: '− CLOSED',
       text: 'Two days have passed since the major earthquake 350 km outside India',
     })
+  })
+})
+
+describe('edition 111 (Thu 26 Nov, 14:30 IST): a quake and two fire states close', () => {
+  const closed = () => edition(111).since.filter((l) => l.kind === 'closed')
+
+  it('since yesterday: the two fire states share a line', () => {
+    expect(edition(111).since.map((l) => `${l.tag} ${l.text} (${l.levels})`)).toEqual([
+      '▲ UP Fires climb further in Gujarat (Level 1 → 2)',
+      '− CLOSED Two days have passed since the moderate earthquake 20 km outside India (was Level 2)',
+      '− CLOSED Fires have stayed at seasonal levels for five days in Maharashtra and Rajasthan (were Level 1)',
+    ])
+    expect(closed().map((l) => l.items)).toEqual([1, 2])
+  })
+
+  it('the closed fold counts items, as the counts beside the headline do, not lines', () => {
+    const { ctx } = edition(111)
+    expect(changeCounts(ctx.since!)).toBe('1 up · 3 closed')
+    expect(closedFold(closed())).toBe('3 items')
+  })
+
+  it('one closed item is "1 item"', () => {
+    expect(closedFold(closed().slice(0, 1))).toBe('1 item')
   })
 })
 

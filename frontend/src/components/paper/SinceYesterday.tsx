@@ -1,4 +1,4 @@
-import type { SinceLine } from '@/lib/desk/copy'
+import { closedFold, type SinceLine } from '@/lib/desk/copy'
 
 interface Props {
   label: string
@@ -53,7 +53,7 @@ export default function SinceYesterday({ label, lines, error, onRetry }: Props) 
               <span className="font-mono text-[11px] font-semibold pt-[3px]">− CLOSED</span>
               <details className="group min-w-0">
                 <summary className="cursor-pointer list-none [&::-webkit-details-marker]:hidden text-[15px] leading-[1.4]">
-                  {closed.length} {closed.length === 1 ? 'item' : 'items'} ·{' '}
+                  {closedFold(closed)} ·{' '}
                   <span className="border-b border-ink-muted group-open:hidden">show</span>
                   <span className="border-b border-ink-muted hidden group-open:inline">hide</span>
                 </summary>
