@@ -254,7 +254,9 @@ The severity stages keep their own windows: `fire_events` 14 days
   only (best effort, keeps the pages it got). Each query's status, count and time go
   into `pipeline_runs.sources.GDACS.parts`. Read timeout `config.GDACS_READ_TIMEOUT_S`,
   90 s (the others keep 30 s); each page's time is logged
-- USGS: earthquakes (India bbox, min magnitude 4.0)
+- USGS: earthquakes (India bbox, min magnitude 4.0), the 90 days up to the run: since
+  27 Nov 2026 `endtime` is the run's own time to the second (UTC). USGS reads a date alone
+  as 00:00 UTC, so the old date-only `endtime` cut off each day's quakes until the next day
 - OpenAQ: AQI readings for Indian cities (PM2.5, PM10, NO2) into `aqi_readings` (no
   longer read by the site); the air item's fallback
 - data.gov.in (CPCB real-time AQI, `datagov.py`): the air desk item's primary source,

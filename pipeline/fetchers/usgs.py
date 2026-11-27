@@ -12,6 +12,14 @@ _7_DAYS_MS = 7 * 24 * 60 * 60 * 1000
 
 
 def _build_params(start_date: str | None = None, end_date: str | None = None) -> dict:
+    """The query; by default the 90 days up to the run itself.
+
+    USGS reads a date-only time as 00:00 UTC. Until 27 Nov 2026 endtime was today's date, so
+    each run cut off every quake since midnight UTC and a quake reached the desk a UTC day late
+    (us6000ud3i, 24 Nov 01:32 UTC: first in edition 108, 31 h on). endtime is now the run's own
+    time to the second (UTC, as USGS assumes). starttime stays a date: 00:00 UTC only widens the
+    90 days. backfill.py passes its own dates, which tile at midnight.
+    """
     now = datetime.now(tz=timezone.utc)
     return {
         "format": "geojson",
@@ -23,7 +31,7 @@ def _build_params(start_date: str | None = None, end_date: str | None = None) ->
         "orderby": "time",
         "limit": 500,
         "starttime": start_date or (now - timedelta(days=90)).strftime("%Y-%m-%d"),
-        "endtime": end_date or now.strftime("%Y-%m-%d"),
+        "endtime": end_date or now.strftime("%Y-%m-%dT%H:%M:%S"),
     }
 
 
