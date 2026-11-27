@@ -247,7 +247,9 @@ The severity stages keep their own windows: `fire_events` 14 days
 - GDACS: three queries a run on the search API (`fetchers/gdacs.py`), filtered with
   `eventlist` (the API ignores `eventtypes`): floods and cyclones first (~11
   features, one page; what the desk levels, and the only one that can fail GDACS
-  for the run), then wildfires (~2 pages, Indonesia's match `country=IND`; if it
+  for the run; from 27 Nov 2026 a 4xx/5xx answer is retried once, as one request
+  after 10 s, `parts.floods_cyclones.retried`; if the retry times out, GDACS fails on
+  the HTTP error), then wildfires (~2 pages, Indonesia's match `country=IND`; if it
   fails, fire items keep their last known alerts), then earthquakes for `events`
   only (best effort, keeps the pages it got). Each query's status, count and time go
   into `pipeline_runs.sources.GDACS.parts`. Read timeout `config.GDACS_READ_TIMEOUT_S`,
@@ -488,7 +490,8 @@ created_at: timestamptz
   FIRMS also timed out in the previous run (`FAIL_ON_SECOND_TIMEOUT` in pipeline.py,
   read from its `sources.last_status`); other sources fail at once. Any other
   fetch error fails the run at once; for GDACS that means only its floods and
-  cyclones query (the wildfire and earthquake queries never fail the run).
+  cyclones query, after its one retry of an HTTP error (the wildfire and earthquake
+  queries never fail the run).
 - A run that fails (exit 1; see *Alerts* for what marks the edition failed), or where
   FIRMS/USGS/OpenAQ go stale, sends an alert via
   notify.py if NOTIFY_WEBHOOK_URL is set (FIRMS's age: its newest observation on its

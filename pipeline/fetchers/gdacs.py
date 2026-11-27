@@ -22,7 +22,8 @@ MAX_PAGES = 50
 
 # Three queries over the same 90-day window, in this order (fetch_detailed):
 #   floods_cyclones  TC;FL  what desk.py levels: ~11 features, one page. Its
-#                           failure is GDACS's failure for the run.
+#                           failure is GDACS's failure for the run; an HTTP
+#                           error (4xx/5xx) is retried once first.
 #   wildfires        WF     the fire desk's forest-fire trigger: ~2 pages
 #                           (Indonesia's wildfires match country=IND). All or
 #                           nothing; a failure leaves fire items their last
@@ -34,6 +35,16 @@ MAX_PAGES = 50
 # and volcanoes included, ~536 features in 6 pages, and one failed page cost
 # the desk everything. Each query also keeps only its own types, in case the
 # filter is ignored again.
+
+# The floods/cyclones query retries one HTTP error (4xx/5xx), with one more request
+# after this wait. Edition 114 (27 Nov 2026) lost GDACS to a single 400: two read
+# timeouts, then a 400 from the third try; the next run's query was fine. Timeouts
+# get no retry of this kind (get_with_retry already gives them three tries of up to
+# 90 s), and the retry itself is one request, so a slow GDACS costs at most one more
+# read timeout. If the retry times out, GDACS fails on the HTTP error, as it did
+# without the retry (a GDACS timeout alone is soft: pipeline.SOFT_TIMEOUT_SOURCES).
+# Recorded as parts.floods_cyclones.retried (0 or 1).
+HTTP_ERROR_RETRY_WAIT_S = 10
 
 # WF and unknown types map to None → excluded from results.
 # WF (wildfire) is kept out of `events`: EONET, read until 17 Nov 2026, carried
@@ -105,21 +116,37 @@ def _is_closed(props: dict) -> bool:
         return False
 
 
-def _fetch_features(params: dict, label: str, out: list[dict]) -> None:
-    """Fetch every page of results for params into out.
+def _fetch_features(params: dict, label: str, out: list[dict], retry_http_error: bool = False) -> int:
+    """Fetch every page of results for params into out; returns the HTTP-error
+    retries made (0 or 1).
 
     Request/parse failures on any page propagate; out keeps the pages
     fetched before the failure (only the best-effort query uses them).
+    retry_http_error: the first 4xx/5xx answer gets one more request after
+    HTTP_ERROR_RETRY_WAIT_S, with no timeout retries of its own.
 
     Each page's time is logged (with retries, and the last request alone) to
     measure how slow the search API is.
     """
+    retried = 0
     for page in range(1, MAX_PAGES + 1):
+        page_params = {**params, "pageSize": PAGE_SIZE, "pageNumber": page}
+        timeout = (DEFAULT_TIMEOUT_S, GDACS_READ_TIMEOUT_S)
         t0 = time.monotonic()
-        resp = get_with_retry(
-            "GDACS", ENDPOINT, params={**params, "pageSize": PAGE_SIZE, "pageNumber": page},
-            timeout=(DEFAULT_TIMEOUT_S, GDACS_READ_TIMEOUT_S),
-        )
+        resp = get_with_retry("GDACS", ENDPOINT, params=page_params, timeout=timeout)
+        if retry_http_error and not retried and resp.status_code >= 400:
+            retried = 1
+            logger.warning("GDACS: %s page %d: HTTP %d, retrying once in %d s",
+                           label, page, resp.status_code, HTTP_ERROR_RETRY_WAIT_S)
+            time.sleep(HTTP_ERROR_RETRY_WAIT_S)
+            try:
+                resp = get_with_retry("GDACS", ENDPOINT, params=page_params, timeout=timeout, timeout_retries=0)
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+                # Fail on the HTTP error, as without the retry: a GDACS timeout is soft (the edition stays ok).
+                logger.warning("GDACS: %s page %d: the retry failed too — %s", label, page, exc)
+                resp.raise_for_status()
+                raise
+            logger.info("GDACS: %s page %d: the retry answered HTTP %d", label, page, resp.status_code)
         took = time.monotonic() - t0
         last = getattr(resp, "elapsed", None)
         last_text = f", last request {last.total_seconds():.1f} s" if last is not None else ""
@@ -134,22 +161,28 @@ def _fetch_features(params: dict, label: str, out: list[dict]) -> None:
             break
     else:
         logger.warning("GDACS: %s stopped after %d pages, results may be truncated", label, MAX_PAGES)
+    return retried
 
 
-def _query(name: str, eventlist: str, params: dict, parts: dict) -> tuple[list[dict], Exception | None]:
+def _query(name: str, eventlist: str, params: dict, parts: dict,
+           retry_http_error: bool = False) -> tuple[list[dict], Exception | None]:
     """One query's features (only its own event types) and its error, if
-    any; records {status, features, duration_s[, error]} in parts[name]."""
+    any; records {status, features, duration_s[, error]} in parts[name], and
+    `retried` (0 or 1) for a query that retries an HTTP error."""
     t0 = time.monotonic()
     got: list[dict] = []
     error = None
+    retried = 0
     try:
-        _fetch_features({**params, "eventlist": eventlist}, name.replace("_", "/"), got)
+        retried = _fetch_features({**params, "eventlist": eventlist}, name.replace("_", "/"), got, retry_http_error)
     except Exception as exc:
         error = exc
     types = set(eventlist.split(";"))
     kept = [f for f in got if (f.get("properties") or {}).get("eventtype") in types]
     status = "ok" if error is None else ("timeout" if isinstance(error, requests.exceptions.Timeout) else "error")
     parts[name] = {"status": status, "features": len(kept), "duration_s": round(time.monotonic() - t0, 1)}
+    if retry_http_error:
+        parts[name]["retried"] = retried
     if error is not None:
         parts[name]["error"] = str(error)[:300]
     return kept, error
@@ -292,7 +325,7 @@ def fetch_detailed(start_date: str | None = None, end_date: str | None = None) -
     )
 
     parts: dict[str, dict] = {}
-    floods_cyclones, error = _query("floods_cyclones", "TC;FL", params, parts)
+    floods_cyclones, error = _query("floods_cyclones", "TC;FL", params, parts, retry_http_error=True)
     if error is not None:
         raise error
     wildfires, wf_error = _query("wildfires", "WF", params, parts)
