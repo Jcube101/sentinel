@@ -120,13 +120,14 @@ backfill.py (one-time)         Pi systemd timer (09:00, 15:00, 21:00 UTC)
 - **Endpoint:** `https://www.gdacs.org/gdacsapi/api/events/geteventlist/SEARCH`
 - **Auth:** None
 - **Format:** GeoJSON FeatureCollection
-- **Provides:** Floods, cyclones, earthquakes, wildfires with alert levels (Green/Orange/Red)
-- **Parameters:** three queries a run, each filtered with `eventlist` (the API ignores
+- **Provides:** Floods, cyclones, wildfires with alert levels (Green/Orange/Red); also
+  earthquakes, not read since 28 Nov 2026 (USGS levels the desk's quakes)
+- **Parameters:** two queries a run, each filtered with `eventlist` (the API ignores
   `eventtypes`): floods and cyclones (`TC;FL`, one page, what the desk levels, and the
-  only query that can fail GDACS for the run), then wildfires (`WF`), then earthquakes
-  (`EQ`, best effort, for `events` only). `country=IND`, `alertlevel=Green;Orange;Red`,
-  rolling 90-day window. Each query's status, count and time go into
-  `pipeline_runs.sources.GDACS.parts`
+  only query that can fail GDACS for the run), then wildfires (`WF`). Until 28 Nov 2026
+  a third query fetched earthquakes (`EQ`, best effort, for `events` only).
+  `country=IND`, `alertlevel=Green;Orange;Red`, rolling 90-day window. Each query's
+  status, count and time go into `pipeline_runs.sources.GDACS.parts`
 - **Cyclone advisories:** for each current India cyclone, the event record and its
   advisory timeline (2 requests, best effort): the latest wind, the peak, the observed
   track and the landfall (from 30 Oct 2026)

@@ -20,7 +20,7 @@ EVENT_DATA_URL = "https://www.gdacs.org/gdacsapi/api/events/geteventdata"
 PAGE_SIZE = 100
 MAX_PAGES = 50
 
-# Three queries over the same 90-day window, in this order (fetch_detailed):
+# Two queries over the same 90-day window, in this order (fetch_detailed):
 #   floods_cyclones  TC;FL  what desk.py levels: ~11 features, one page. Its
 #                           failure is GDACS's failure for the run; an HTTP
 #                           error (4xx/5xx) is retried once first.
@@ -28,8 +28,11 @@ MAX_PAGES = 50
 #                           (Indonesia's wildfires match country=IND). All or
 #                           nothing; a failure leaves fire items their last
 #                           known alerts, and the run goes on.
-#   earthquakes      EQ     the events table only (USGS levels quakes): best
-#                           effort; a failure keeps the pages it got.
+# Until 28 Nov 2026 a third query fetched earthquakes (EQ), ~220 features in 3
+# pages, for the events table only: USGS levels the desk's quakes and nothing
+# read GDACS's. It was one more request on a busy API (its 400s are its own
+# database pool running out). Its rows stay in `events` until the 60-day
+# cleanup, which archives them first, as for every GDACS row.
 # The API filters on `eventlist` (semicolons). Until 29 Oct 2026 the fetcher
 # sent `eventtypes`, which the API ignores: every run got all types, droughts
 # and volcanoes included, ~536 features in 6 pages, and one failed page cost
@@ -50,9 +53,8 @@ HTTP_ERROR_RETRY_WAIT_S = 10
 # WF (wildfire) is kept out of `events`: EONET, read until 17 Nov 2026, carried
 # the same GDACS wildfire alerts (same ids), and nothing reads them from there
 # (the site reads the desk tables). The severity stage uses GDACS WF alerts only
-# as the forest-fire trigger.
+# as the forest-fire trigger. EQ isn't fetched since 28 Nov 2026 (see above).
 CATEGORY_MAP = {
-    "EQ": "earthquake",
     "TC": "cyclone",
     "FL": "flood",
     "WF": None,
@@ -121,7 +123,8 @@ def _fetch_features(params: dict, label: str, out: list[dict], retry_http_error:
     retries made (0 or 1).
 
     Request/parse failures on any page propagate; out keeps the pages
-    fetched before the failure (only the best-effort query uses them).
+    fetched before the failure (no query uses them since the best-effort
+    earthquake query was dropped, 28 Nov 2026).
     retry_http_error: the first 4xx/5xx answer gets one more request after
     HTTP_ERROR_RETRY_WAIT_S, with no timeout retries of its own.
 
@@ -310,14 +313,14 @@ def fetch(start_date: str | None = None, end_date: str | None = None) -> list[di
 
 
 def fetch_detailed(start_date: str | None = None, end_date: str | None = None) -> tuple[list[dict], dict]:
-    """(events rows, {"alerts", "wildfires_ok", "parts"}) from the three queries above.
+    """(events rows, {"alerts", "wildfires_ok", "parts"}) from the two queries above.
 
     Raises only when the floods/cyclones query fails (GDACS failed for the
     run). alerts holds every India-affecting FL/TC event and, when
     wildfires_ok, every WF event (see _to_alert); a current cyclone's alert
     also has its observed "track" (_storm_track) when GDACS gave it. The events rows come from
-    the floods/cyclones query plus whatever the earthquake query got. parts:
-    each query's status, feature count, time and error, for pipeline_runs.
+    the floods/cyclones query. parts: each query's status, feature count, time and error,
+    for pipeline_runs.
     """
     params = _build_params(start_date, end_date)
     logger.info(
@@ -332,10 +335,6 @@ def fetch_detailed(start_date: str | None = None, end_date: str | None = None) -
     if wf_error is not None:
         logger.warning("GDACS: wildfire alerts failed, fire items keep their last known alerts — %s", wf_error)
         wildfires = []
-    earthquakes, eq_error = _query("earthquakes", "EQ", params, parts)
-    if eq_error is not None:
-        logger.warning("GDACS: earthquake events failed, keeping the %d fetched before it (best effort) — %s",
-                       len(earthquakes), eq_error)
     logger.info("GDACS: received %s", ", ".join(f"{n} {p['features']} ({p['status']})" for n, p in parts.items()))
 
     alerts = {}
@@ -355,7 +354,7 @@ def fetch_detailed(start_date: str | None = None, end_date: str | None = None) -
     skipped_old = 0
 
     events = {}
-    for feature in floods_cyclones + earthquakes:
+    for feature in floods_cyclones:
         try:
             props = feature.get("properties", {})
             geometry = feature.get("geometry", {})
@@ -416,7 +415,7 @@ def fetch_detailed(start_date: str | None = None, end_date: str | None = None) -
                 ),
                 "severity": severity,
                 "severity_value": severity_value,
-                "severity_unit": "magnitude" if eventtype == "EQ" else None,
+                "severity_unit": None,
                 "status": status,
                 "started_at": _parse_dt(props.get("fromdate")),
                 "closed_at": _parse_dt(props.get("todate")) if status == "closed" else None,

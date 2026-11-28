@@ -1,4 +1,4 @@
-"""GDACS fetcher: the three queries, paging, de-duplication and category filtering.
+"""GDACS fetcher: the two queries, paging, de-duplication and category filtering.
 
 The HTTP layer is replaced with a fake, so these tests make no network calls.
 """
@@ -63,7 +63,8 @@ class JsonResponse:
         return self._body
 
 
-FC, WF, EQ = "TC;FL", "WF", "EQ"   # the three queries' eventlist values
+FC, WF = "TC;FL", "WF"   # the two queries' eventlist values
+EQ = "EQ"                # the third query's, until 28 Nov 2026
 TIMELINE_URL = "https://www.gdacs.org/gdacsapi/api/export/gettimeline?id=816527"
 
 
@@ -139,9 +140,9 @@ def test_no_events_at_all_returns_empty(fake_api):
     assert rows == [] and extras["alerts"] == [] and extras["wildfires_ok"] is True
 
 
-def test_three_queries_in_order_with_eventlist(fake_api):
+def test_two_queries_in_order_with_eventlist(fake_api):
     gdacs.fetch()
-    assert [q for q, _ in fake_api["requested"]] == [FC, WF, EQ]
+    assert [q for q, _ in fake_api["requested"]] == [FC, WF]
     params = fake_api["calls"][0]["params"]
     assert "eventtypes" not in params                       # the API ignores it
     assert (params["country"], params["alertlevel"]) == ("IND", "Green;Orange;Red")
@@ -151,7 +152,7 @@ def test_every_page_uses_the_longer_gdacs_read_timeout(fake_api):
     fake_api["pages"] = {FC: [_full_page(1)]}
     gdacs.fetch()
     assert config.GDACS_READ_TIMEOUT_S == 90
-    assert [c["timeout"] for c in fake_api["calls"]] == [(30, 90)] * 4    # FC pages 1-2, WF, EQ
+    assert [c["timeout"] for c in fake_api["calls"]] == [(30, 90)] * 3    # FC pages 1-2, WF
 
 
 def test_each_page_time_is_logged(fake_api, caplog):
@@ -167,22 +168,31 @@ def test_each_page_time_is_logged(fake_api, caplog):
     assert lines[2].startswith("GDACS: wildfires page 1: no content, ")
 
 
-def test_wildfire_and_drought_kept_out_of_events(fake_api):
+def test_wildfire_drought_and_quake_kept_out_of_events(fake_api):
     fake_api["pages"] = [FakeResponse(200, [
-        _feature(1, "WF"), _feature(2, "DR"), _feature(3, "EQ"),
+        _feature(1, "WF"), _feature(2, "DR"), _feature(3, "EQ"), _feature(4, "FL"),
     ])]
-    assert [e["id"] for e in gdacs.fetch()] == ["GDACS-EQ-3"]
+    assert [e["id"] for e in gdacs.fetch()] == ["GDACS-FL-4"]
 
 
 def test_each_query_keeps_only_its_own_types(fake_api):
     # The API ignored the old `eventtypes` filter; if it ignores eventlist too,
-    # quakes must not reach the alerts and wildfires must not reach events.
+    # quakes must not reach the alerts or events, and wildfires must not reach events.
     fake_api["pages"] = [FakeResponse(200, [_india(1, "TC"), _india(2, "WF"), _india(3, "EQ"), _india(4, "DR")])]
     rows, extras = gdacs.fetch_detailed()
     assert sorted(a["id"] for a in extras["alerts"]) == ["GDACS-TC-1", "GDACS-WF-2"]
-    assert sorted(r["id"] for r in rows) == ["GDACS-EQ-3", "GDACS-TC-1"]
+    assert [r["id"] for r in rows] == ["GDACS-TC-1"]
     assert {n: p["features"] for n, p in extras["parts"].items() if n != "tracks"} == {
-        "floods_cyclones": 1, "wildfires": 1, "earthquakes": 1}
+        "floods_cyclones": 1, "wildfires": 1}
+
+
+def test_earthquakes_are_not_fetched(fake_api):
+    # Since 28 Nov 2026: USGS levels the desk's quakes, and nothing read GDACS's (events only).
+    fake_api["pages"] = {FC: [FakeResponse(200, [_india(1, "FL")])], EQ: [FakeResponse(200, [_feature(3, "EQ")])]}
+    rows, extras = gdacs.fetch_detailed()
+    assert EQ not in {q for q, _ in fake_api["requested"]}
+    assert [r["id"] for r in rows] == ["GDACS-FL-1"]
+    assert set(extras["parts"]) == {"floods_cyclones", "wildfires"}
 
 
 def test_duplicate_event_across_pages_returned_once(fake_api):
@@ -236,7 +246,7 @@ def test_floods_cyclones_fails_when_the_retry_fails_too(fake_api):
     fake_api["pages"] = {FC: [[FakeResponse(503), FakeResponse(400)]]}
     with pytest.raises(RuntimeError, match="HTTP 400"):
         gdacs.fetch_detailed()
-    assert fake_api["requested"] == [(FC, 1), (FC, 1)]   # one retry; wildfires and earthquakes never asked
+    assert fake_api["requested"] == [(FC, 1), (FC, 1)]   # one retry; wildfires never asked
 
 
 def test_floods_cyclones_retry_that_times_out_fails_on_the_http_error(fake_api, caplog):
@@ -250,12 +260,12 @@ def test_floods_cyclones_retry_that_times_out_fails_on_the_http_error(fake_api, 
 
 
 def test_only_the_floods_cyclones_query_retries(fake_api):
-    fake_api["pages"] = {FC: [FakeResponse(200, [_india(1, "TC")])], WF: [FakeResponse(400)], EQ: [FakeResponse(500)]}
+    fake_api["pages"] = {FC: [FakeResponse(200, [_india(1, "TC")])], WF: [FakeResponse(400)]}
     rows, extras = gdacs.fetch_detailed()
-    assert (_pages(fake_api, WF), _pages(fake_api, EQ)) == ([1], [1])
+    assert _pages(fake_api, WF) == [1]
     assert extras["wildfires_ok"] is False and fake_api["sleeps"] == []
     assert extras["parts"]["floods_cyclones"]["retried"] == 0
-    assert "retried" not in extras["parts"]["wildfires"] and "retried" not in extras["parts"]["earthquakes"]
+    assert "retried" not in extras["parts"]["wildfires"]
 
 
 def _india(i, kind):
@@ -267,24 +277,12 @@ def _india(i, kind):
 def test_wildfire_failure_keeps_flood_and_cyclone_alerts(fake_api):
     # Page 6 of the old single query answered 400 (No. 10, the 28 Oct dry run).
     fake_api["pages"] = {FC: [FakeResponse(200, [_india(1, "TC")])],
-                         WF: [_full_page(1, eventtype="WF"), FakeResponse(400)],
-                         EQ: [FakeResponse(200, [_feature(3, "EQ")])]}
+                         WF: [_full_page(1, eventtype="WF"), FakeResponse(400)]}
     rows, extras = gdacs.fetch_detailed()
     assert [a["id"] for a in extras["alerts"]] == ["GDACS-TC-1"] and extras["wildfires_ok"] is False
-    assert sorted(r["id"] for r in rows) == ["GDACS-EQ-3", "GDACS-TC-1"]
+    assert [r["id"] for r in rows] == ["GDACS-TC-1"]
     wf = extras["parts"]["wildfires"]
     assert (wf["status"], wf["error"]) == ("error", "HTTP 400")
-
-
-def test_earthquake_failure_is_best_effort(fake_api):
-    fake_api["pages"] = {FC: [FakeResponse(200, [_india(1, "FL")])],
-                         EQ: [_full_page(1, coords=IN_INDIA, eventtype="EQ"),
-                              requests.exceptions.ReadTimeout("read timed out")]}
-    rows, extras = gdacs.fetch_detailed()
-    assert len(rows) == 1 + gdacs.PAGE_SIZE                        # the flood + the page it got
-    assert [a["id"] for a in extras["alerts"]] == ["GDACS-FL-1"] and extras["wildfires_ok"] is True
-    eq = extras["parts"]["earthquakes"]
-    assert (eq["status"], eq["features"]) == ("timeout", gdacs.PAGE_SIZE)
 
 
 def test_page_guard_stops_runaway_paging(fake_api, monkeypatch):

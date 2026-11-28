@@ -244,16 +244,20 @@ The severity stages keep their own windows: `fire_events` 14 days
   rows in `events` (24 Nov 2025 to 6 Nov 2026) and its `sources` row stay, and nothing
   deletes them; editions 1-85 keep it in `pipeline_runs.sources`, editions from 86 don't
   have it
-- GDACS: three queries a run on the search API (`fetchers/gdacs.py`), filtered with
+- GDACS: two queries a run on the search API (`fetchers/gdacs.py`), filtered with
   `eventlist` (the API ignores `eventtypes`): floods and cyclones first (~11
   features, one page; what the desk levels, and the only one that can fail GDACS
   for the run; from 27 Nov 2026 a 4xx/5xx answer is retried once, as one request
   after 10 s, `parts.floods_cyclones.retried`; if the retry times out, GDACS fails on
   the HTTP error), then wildfires (~2 pages, Indonesia's match `country=IND`; if it
-  fails, fire items keep their last known alerts), then earthquakes for `events`
-  only (best effort, keeps the pages it got). Each query's status, count and time go
-  into `pipeline_runs.sources.GDACS.parts`. Read timeout `config.GDACS_READ_TIMEOUT_S`,
-  90 s (the others keep 30 s); each page's time is logged
+  fails, fire items keep their last known alerts). Until 28 Nov 2026 a third query
+  fetched earthquakes for `events` only (best effort); USGS levels the desk's quakes and
+  nothing read GDACS's. Its rows stay in `events` until the 60-day cleanup, archived
+  first like every GDACS row. Each query's status, count and time go into
+  `pipeline_runs.sources.GDACS.parts`. Read timeout `config.GDACS_READ_TIMEOUT_S`, 90 s
+  (the others keep 30 s); each page's time is logged. GDACS's `events` rows are now only
+  floods and cyclones in the India box, so a quiet stretch can leave none: the staleness
+  check logs that and doesn't alert (`SPARSE_SOURCES`)
 - USGS: earthquakes (India bbox, min magnitude 4.0), the 90 days up to the run: since
   27 Nov 2026 `endtime` is the run's own time to the second (UTC). USGS reads a date alone
   as 00:00 UTC, so the old date-only `endtime` cut off each day's quakes until the next day

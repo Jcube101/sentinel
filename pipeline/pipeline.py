@@ -67,7 +67,9 @@ AQI_STALENESS_THRESHOLD = timedelta(hours=48)
 # GDACS the reliable signal is whether the fetch itself succeeded, which is
 # already what fails the run and fires the OnFailure alert; row age is still
 # logged for visibility but never triggers a WARNING or a staleness
-# notification.
+# notification. No rows at all is the same signal: since 28 Nov 2026 GDACS writes
+# only floods and cyclones in the India box (no earthquakes), and the 60-day
+# cleanup can empty them in a quiet stretch.
 SPARSE_SOURCES = {"GDACS"}
 
 
@@ -239,8 +241,9 @@ def _newest_observation_age(supabase, source_id: str) -> timedelta | None:
 
 def _check_staleness(supabase, fetch_results: dict) -> None:
     """Log the newest-row age per source; notify Job when a dense source has
-    gone stale, or when any source has zero rows on record. FIRMS isn't in
-    events: its age is that of its newest observation in `sources`.
+    gone stale or has zero rows on record (an event-driven source's empty
+    table is only logged). FIRMS isn't in events: its age is that of its
+    newest observation in `sources`.
 
     This is the tripwire that would have caught FIRMS silently ingesting
     nothing for 35 days — every prior run reported "success" with no signal
@@ -261,6 +264,9 @@ def _check_staleness(supabase, fetch_results: dict) -> None:
 
         if age is None:
             where = "events table has zero rows" if source in EVENT_SOURCES else "sources has no newest observation"
+            if source in SPARSE_SOURCES:
+                logger.info("staleness: %s: %s (event-driven source, not alerted)", source, where)
+                continue
             logger.warning("staleness: %s: %s", source, where)
             notify.send_alert(
                 f"Sentinel: {source} has never ingested any rows",

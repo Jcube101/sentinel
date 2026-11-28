@@ -58,3 +58,24 @@ def test_usgs_still_reads_events(monkeypatch):
     sent = _alerts(monkeypatch)
     pipeline._check_staleness(_db(_ago(hours=6), usgs_started=_ago(days=8)), FETCHED)
     assert sent == ["Sentinel: USGS data is stale"]
+
+
+def _without(db, source):
+    db.tables["events"] = [r for r in db.rows("events") if r["source"] != source]
+    return db
+
+
+def test_gdacs_with_no_rows_left_is_not_alerted(monkeypatch, caplog):
+    # Since 28 Nov 2026 GDACS writes only floods and cyclones in the India box (no
+    # quakes), so the 60-day cleanup can empty its rows in a quiet stretch.
+    sent = _alerts(monkeypatch)
+    with caplog.at_level("INFO", logger="pipeline"):
+        pipeline._check_staleness(_without(_db(_ago(hours=6)), "GDACS"), FETCHED)
+    assert sent == []
+    assert "staleness: GDACS: events table has zero rows (event-driven source, not alerted)" in caplog.text
+
+
+def test_usgs_with_no_rows_still_alerts(monkeypatch):
+    sent = _alerts(monkeypatch)
+    pipeline._check_staleness(_without(_db(_ago(hours=6)), "USGS"), FETCHED)
+    assert sent == ["Sentinel: USGS has never ingested any rows"]
