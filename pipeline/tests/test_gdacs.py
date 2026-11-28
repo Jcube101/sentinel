@@ -259,13 +259,61 @@ def test_floods_cyclones_retry_that_times_out_fails_on_the_http_error(fake_api, 
     assert "floods/cyclones page 1: the retry failed too — read timed out" in caplog.text
 
 
-def test_only_the_floods_cyclones_query_retries(fake_api):
-    fake_api["pages"] = {FC: [FakeResponse(200, [_india(1, "TC")])], WF: [FakeResponse(400)]}
+def test_wildfires_retry_an_http_error_once(fake_api, caplog):
+    # Edition 116 (28 Nov 2026, 02:30 IST): the wildfire query got a 400 (GDACS's own
+    # database pool timing out), so fire items kept their last known alerts.
+    fake_api["pages"] = {FC: [FakeResponse(200, [_india(1, "TC")])],
+                         WF: [[FakeResponse(400), FakeResponse(200, [_india(2, "WF")])]]}
+    with caplog.at_level("INFO", logger="fetchers.gdacs"):
+        rows, extras = gdacs.fetch_detailed()
+    assert extras["wildfires_ok"] is True
+    assert sorted(a["id"] for a in extras["alerts"]) == ["GDACS-TC-1", "GDACS-WF-2"]
+    assert _pages(fake_api, WF) == [1, 1]
+    first, retry = [c for c in fake_api["calls"] if c["params"]["eventlist"] == WF]
+    assert retry["params"] == first["params"] and retry["timeout"] == first["timeout"]
+    assert retry["timeout_retries"] == 0 and "timeout_retries" not in first   # the retry is one request
+    assert fake_api["sleeps"] == [gdacs.HTTP_ERROR_RETRY_WAIT_S]
+    wf, fc = extras["parts"]["wildfires"], extras["parts"]["floods_cyclones"]
+    assert (wf["status"], wf["features"], wf["retried"]) == ("ok", 1, 1)
+    assert fc["retried"] == 0
+    assert f"wildfires page 1: HTTP 400, retrying once in {gdacs.HTTP_ERROR_RETRY_WAIT_S} s" in caplog.text
+    assert "wildfires page 1: the retry answered HTTP 200" in caplog.text
+
+
+def test_wildfires_fail_softly_when_the_retry_fails_too(fake_api):
+    fake_api["pages"] = {FC: [FakeResponse(200, [_india(1, "TC")])], WF: [[FakeResponse(503), FakeResponse(400)]]}
+    rows, extras = gdacs.fetch_detailed()                 # no raise: GDACS stays ok for the run
+    assert [a["id"] for a in extras["alerts"]] == ["GDACS-TC-1"] and extras["wildfires_ok"] is False
+    assert _pages(fake_api, WF) == [1, 1]
+    wf = extras["parts"]["wildfires"]
+    assert (wf["status"], wf["error"], wf["retried"]) == ("error", "HTTP 400", 1)
+
+
+def test_wildfire_retry_that_times_out_fails_on_the_http_error(fake_api, caplog):
+    fake_api["pages"] = {WF: [[FakeResponse(500), requests.exceptions.ReadTimeout("read timed out")]]}
     rows, extras = gdacs.fetch_detailed()
-    assert _pages(fake_api, WF) == [1]
-    assert extras["wildfires_ok"] is False and fake_api["sleeps"] == []
-    assert extras["parts"]["floods_cyclones"]["retried"] == 0
-    assert "retried" not in extras["parts"]["wildfires"]
+    assert _pages(fake_api, WF) == [1, 1]                  # no tries after the retry
+    wf = extras["parts"]["wildfires"]
+    assert (wf["status"], wf["error"], wf["retried"]) == ("error", "HTTP 500", 1)
+    assert "wildfires page 1: the retry failed too — read timed out" in caplog.text
+
+
+def test_wildfire_timeout_gets_no_retry_of_its_own(fake_api):
+    fake_api["pages"] = {WF: [requests.exceptions.ReadTimeout("read timed out")]}
+    rows, extras = gdacs.fetch_detailed()
+    assert _pages(fake_api, WF) == [1] and fake_api["sleeps"] == []
+    wf = extras["parts"]["wildfires"]
+    assert (wf["status"], wf["retried"]) == ("timeout", 0)
+
+
+def test_each_query_retries_once_on_its_own(fake_api):
+    # One retry per query, not per run: floods/cyclones' retry doesn't use up the wildfires'.
+    fake_api["pages"] = {FC: [[FakeResponse(400), FakeResponse(200, [_india(1, "FL")])]],
+                         WF: [[FakeResponse(400), FakeResponse(200, [_india(2, "WF")])]]}
+    rows, extras = gdacs.fetch_detailed()
+    assert (_pages(fake_api, FC), _pages(fake_api, WF)) == ([1, 1], [1, 1])
+    assert fake_api["sleeps"] == [gdacs.HTTP_ERROR_RETRY_WAIT_S] * 2
+    assert {n: p["retried"] for n, p in extras["parts"].items()} == {"floods_cyclones": 1, "wildfires": 1}
 
 
 def _india(i, kind):
@@ -275,14 +323,16 @@ def _india(i, kind):
 
 
 def test_wildfire_failure_keeps_flood_and_cyclone_alerts(fake_api):
-    # Page 6 of the old single query answered 400 (No. 10, the 28 Oct dry run).
+    # Page 6 of the old single query answered 400 (No. 10, the 28 Oct dry run). Page 2
+    # here answers 400 to its request and to the retry; page 1's fires aren't used.
     fake_api["pages"] = {FC: [FakeResponse(200, [_india(1, "TC")])],
                          WF: [_full_page(1, eventtype="WF"), FakeResponse(400)]}
     rows, extras = gdacs.fetch_detailed()
     assert [a["id"] for a in extras["alerts"]] == ["GDACS-TC-1"] and extras["wildfires_ok"] is False
     assert [r["id"] for r in rows] == ["GDACS-TC-1"]
+    assert _pages(fake_api, WF) == [1, 2, 2]
     wf = extras["parts"]["wildfires"]
-    assert (wf["status"], wf["error"]) == ("error", "HTTP 400")
+    assert (wf["status"], wf["error"], wf["retried"]) == ("error", "HTTP 400", 1)
 
 
 def test_page_guard_stops_runaway_paging(fake_api, monkeypatch):

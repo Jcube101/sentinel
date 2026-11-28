@@ -250,7 +250,9 @@ The severity stages keep their own windows: `fire_events` 14 days
   for the run; from 27 Nov 2026 a 4xx/5xx answer is retried once, as one request
   after 10 s, `parts.floods_cyclones.retried`; if the retry times out, GDACS fails on
   the HTTP error), then wildfires (~2 pages, Indonesia's match `country=IND`; if it
-  fails, fire items keep their last known alerts). Until 28 Nov 2026 a third query
+  fails, fire items keep their last known alerts; from 28 Nov 2026 it retries an HTTP
+  error the same way, `parts.wildfires.retried`, 1 also when the query still failed).
+  Until 28 Nov 2026 a third query
   fetched earthquakes for `events` only (best effort); USGS levels the desk's quakes and
   nothing read GDACS's. Its rows stay in `events` until the 60-day cleanup, archived
   first like every GDACS row. Each query's status, count and time go into

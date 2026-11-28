@@ -134,7 +134,9 @@ backfill.py (one-time)         Pi systemd timer (09:00, 15:00, 21:00 UTC)
 - **Paging:** the API returns at most 100 rows a page
 - **Timeouts:** 90 s read timeout for GDACS only (`config.GDACS_READ_TIMEOUT_S`; 30 s
   connect; kept, decided 29 Oct 2026), 3 tries on timeouts and connection errors, each
-  page's time logged. A GDACS timeout never fails the run
+  page's time logged. A GDACS timeout never fails the run. An HTTP error (4xx/5xx) gets
+  one more request after 10 s, once per query (floods/cyclones from 27 Nov 2026,
+  wildfires from 28 Nov), recorded as `parts.<query>.retried`
 - **Note:** Country filter is not strict (it also matches Indonesia) — requires post-fetch bbox filter
 - **Wildfire alerts** are kept out of `events` (EONET carries the same fires); the fire
   desk uses them only to lift a state to Level 3
