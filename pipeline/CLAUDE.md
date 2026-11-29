@@ -25,7 +25,7 @@ stored). Edition 25, before the GDACS split, took 662 s, 499 s of it GDACS.
 failed (so it alerts) while the others still run.
 1. `runs.start_run()`: the `pipeline_runs` row (edition); skipped by `--dry-run`
 2. Fetchers: FIRMS, GDACS, USGS, OpenAQ (`FETCHERS`), then the FIRMS timeout rule
-   (`_tolerate_first_timeouts`, see *Key Rules*)
+   (`_tolerate_first_timeouts`) and the GDACS alert rule (`_first_failures`), see *Key Rules*
 3. Upserts to `events` (GDACS, USGS) and `aqi_readings`; `runs.record_sources()`
    writes freshness on `sources` (FIRMS included)
 4. `fire.py`: fire events
@@ -46,8 +46,14 @@ failed (so it alerts) while the others still run.
   (the `events` / `aqi_readings` writes, the local archive, OpenAQ while data.gov.in set the
   air item) leaves the edition ok and still alerts. The run's last log line says which:
   `run: edition N failed (...)` or `run: edition N ok (the desk is complete); alerting for: ...`.
+- **GDACS alerts from its second failure in a row** (since 29 Nov 2026): a failed GDACS
+  fetch still fails the edition and leaves flood and cyclone items last-known, but it
+  alerts only if GDACS's `sources.last_status` from the previous run is `error` too
+  (`ALERT_ON_SECOND_FAILURE`, *Key Rules*). With nothing else failed, the run exits 0 and
+  its last line ends `; no alert: GDACS did not fail in the previous run`.
 - **Failed run:** `pipeline.py` exits 1 when anything failed (a failed edition or any of the
-  above), or the run record couldn't be created; systemd then runs `sentinel-pipeline-alert.service`
+  above, except GDACS's first failure in a row), or the run record couldn't be created;
+  systemd then runs `sentinel-pipeline-alert.service`
   (`notify_failure.py`, `OnFailure=` on the service). That alert is a POST to
   `NOTIFY_WEBHOOK_URL`, so it cannot be delivered while the Pi's own network or DNS is down:
   on 6 Nov 2026 two editions (14:30 and 20:30 IST) were lost that way with no message.
@@ -499,8 +505,13 @@ created_at: timestamptz
   read from its `sources.last_status`); other sources fail at once. Any other
   fetch error fails the run at once; for GDACS that means only its floods and
   cyclones query, after its one retry of an HTTP error (the wildfire and earthquake
-  queries never fail the run).
-- A run that fails (exit 1; see *Alerts* for what marks the edition failed), or where
+  queries never fail the run). A GDACS failure fails the edition but alerts only if
+  GDACS's `sources.last_status` from the previous run is `error` too
+  (`ALERT_ON_SECOND_FAILURE` in pipeline.py, read before this run records its own; if
+  it can't be read, it alerts). A GDACS timeout isn't a failure, so a failure after one
+  doesn't alert; a failed `events` write also records `error`, so a failure after one does.
+- A run that fails (exit 1; see *Alerts* for what marks the edition failed and for
+  GDACS's second-failure rule), or where
   FIRMS/USGS/OpenAQ go stale, sends an alert via
   notify.py if NOTIFY_WEBHOOK_URL is set (FIRMS's age: its newest observation on its
   `sources` row; USGS's: its newest row in `events`; OpenAQ's: `aqi_readings`); GDACS is event-driven and

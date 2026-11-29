@@ -88,7 +88,8 @@ def _dedup(rows: list) -> list:
 # Sources whose timeouts (after the fetcher's own retries) are logged as a
 # warning instead of failing the run. GDACS is event-driven, already exempt
 # from staleness alerts, and its API has had multi-hour outages where it
-# hangs rather than erroring. HTTP/parse errors still fail the run.
+# hangs rather than erroring. HTTP/parse errors still fail the edition (alerting
+# from the second in a row, ALERT_ON_SECOND_FAILURE).
 SOFT_TIMEOUT_SOURCES = {"GDACS"}
 
 # Sources whose timeout fails the run only when the previous run's fetch of
@@ -97,6 +98,16 @@ SOFT_TIMEOUT_SOURCES = {"GDACS"}
 # with the fire desk's items kept last-known. A longer outage also trips
 # the 2-day FIRMS staleness alert. HTTP/parse errors still fail at once.
 FAIL_ON_SECOND_TIMEOUT = {"FIRMS"}
+
+# Sources whose failed fetch (after the fetcher's own retries) still fails the edition,
+# with their items kept last-known, but alerts only when the previous run's fetch of the
+# same source failed too (its sources row's last_status is "error", written by that run),
+# as FIRMS's timeouts do. GDACS's floods and cyclones query answered HTTP 400 after its
+# retry in editions 114 (27 Nov 2026) and 119 (29 Nov), GDACS's own database pool timing
+# out, and the next edition read it each time. A GDACS timeout isn't a failure (it's
+# soft), so a failure after one is a first failure. A failed events write after a good
+# fetch also records "error", so a GDACS failure the run after that alerts at once.
+ALERT_ON_SECOND_FAILURE = {"GDACS"}
 
 # EONET (NASA's natural-event tracker) was read until edition 85 (17 Nov 2026): it fed
 # no desk item and carried the same storms and fires as GDACS. Its rows stay in `events`
@@ -180,6 +191,35 @@ def _tolerate_first_timeouts(supabase, results: dict[str, runs.FetchResult]) -> 
             result.ok = True
             logger.warning("%s: timed out, but not in the previous run (%s): not failing the run; "
                            "a timeout next run will", name, previous or "no status yet")
+
+
+def _first_failures(supabase, results: dict[str, runs.FetchResult]) -> set[str]:
+    """The ALERT_ON_SECOND_FAILURE sources whose fetch failed in this run but not in the
+    previous one: they still fail the edition, but don't alert. Read before this run
+    records its own status. If the previous status can't be read, the failure alerts."""
+    first = set()
+    for name in sorted(ALERT_ON_SECOND_FAILURE):
+        result = results.get(name)
+        if result is None or result.ok:
+            continue
+        sid = runs.SOURCE_IDS[name]
+        try:
+            rows = (supabase.table(runs.SOURCES_TABLE).select("id,last_status")
+                    .eq("id", sid).execute().data)
+        except Exception as exc:
+            logger.error("%s: failed, and the previous run's status could not be read (%s): alerting", name, exc)
+            continue
+        if not rows:
+            logger.error("%s: failed, and there is no sources row to compare with: alerting", name)
+            continue
+        previous = rows[0].get("last_status")
+        if previous == "error":
+            logger.error("%s: failed in the previous run too: alerting", name)
+        else:
+            first.add(name)
+            logger.warning("%s: failed, but not in the previous run (%s): the edition fails without an alert; "
+                           "a failure next run alerts", name, previous or "no status yet")
+    return first
 
 
 def _upsert(supabase, table: str, rows: list, conflict_key: str) -> int:
@@ -399,6 +439,7 @@ def run(dry_run: bool = False):
     # --- Run fetchers ---
     results = {name: _run_fetcher(name, module) for name, module in FETCHERS}
     _tolerate_first_timeouts(supabase, results)
+    first_failures = _first_failures(supabase, results)
     failed_sources = [name for name, result in results.items() if not result.ok]
     # For the staleness alerts' "last fetch" line: whether data came back, even when a
     # timeout didn't fail the run.
@@ -649,17 +690,23 @@ def run(dry_run: bool = False):
             logger.error("runs: could not close run record %d — %s", run_id, exc)
             runs_ok = False
 
+    # Whether to alert (exit 1): any failure, except an ALERT_ON_SECOND_FAILURE source's
+    # first one in a row when nothing else failed. That edition is still failed above.
+    quiet = [n for n in desk_failed if n in first_failures]
+    alert = bool(alert_only) or not runs_ok or len(quiet) < len(desk_failed)
+
     # The last log line, so the failure alert's log tail says what failed.
     edition = f"edition {run_id}" if run_id is not None else "dry run" if dry_run else "run (no edition record)"
     if edition_failed:
-        logger.error("run: %s failed (%s)%s", edition,
+        logger.error("run: %s failed (%s)%s%s", edition,
                      f"desk sources failed: {', '.join(desk_failed)}" if desk_failed
                      else "a severity stage or the run record failed, see above",
-                     f"; also {', '.join(alert_only)}" if alert_only else "")
+                     f"; also {', '.join(alert_only)}" if alert_only else "",
+                     "" if alert else f"; no alert: {', '.join(quiet)} did not fail in the previous run")
     elif alert_only:
         logger.error("run: %s ok (the desk is complete); alerting for: %s", edition, ", ".join(alert_only))
 
-    return 1 if (edition_failed or alert_only or not runs_ok) else 0
+    return 1 if alert else 0
 
 
 if __name__ == "__main__":

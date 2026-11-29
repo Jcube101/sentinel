@@ -78,7 +78,8 @@ A systemd timer on a Raspberry Pi runs the pipeline at 09:00, 15:00 and 21:00 UT
     ok or failed. An edition fails only when something the desk depends on failed: FIRMS,
     GDACS or USGS, OpenAQ when the air item needed it, a severity stage or the edition's own
     record. Any other failure (a write to `events` or `aqi_readings`, the local archive)
-    leaves the edition ok and still alerts.
+    leaves the edition ok and still alerts. A GDACS failure fails the edition but alerts
+    only when GDACS failed in the previous edition too.
 
 Each severity stage (4–8) is isolated: if one fails, the run is marked failed and alerts,
 but the other stages still run. When a source doesn't answer, its items keep their last

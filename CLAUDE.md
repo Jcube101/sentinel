@@ -62,7 +62,8 @@ earlier writes stand.
 10. Staleness check, then the run record is closed as ok or failed. Failed only when
     something the desk depends on failed (a desk source, a severity stage, the edition's own
     record); any other failure (the `events` / `aqi_readings` writes, the local archive)
-    leaves it ok but still alerts (pipeline/CLAUDE.md, *Alerts*)
+    leaves it ok but still alerts. A GDACS failure fails the edition but alerts only when
+    GDACS failed in the previous run too (pipeline/CLAUDE.md, *Alerts*)
 
 ## Working rules
 - **Worktrees:** the timer runs whatever is checked out in the main checkout, so it stays

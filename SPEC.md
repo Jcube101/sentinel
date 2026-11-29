@@ -316,7 +316,10 @@ affect the others or the pipeline exit code.
 - Each severity stage runs in its own `try/except`: a failed stage marks the
   run failed but doesn't stop the other stages or undo earlier writes.
 - Exit code is `1` if any fetcher (after the timeout rules above), upsert,
-  archive, the run record or a severity stage failed, `0` on full success.
+  archive, the run record or a severity stage failed, `0` on full success. One
+  exception: a GDACS failure when GDACS didn't fail in the previous run exits `0`
+  if nothing else failed, though the edition is still marked failed
+  (`ALERT_ON_SECOND_FAILURE`).
 - `_check_staleness()` runs at the end of every call, regardless of exit
   code, and never affects it: staleness is a notification concern (see
   Alerting below), not a hard failure.
