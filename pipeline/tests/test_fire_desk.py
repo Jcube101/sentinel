@@ -256,12 +256,15 @@ COMPLETE = ("08:05", "18:45", "20:41")
 
 
 def _results(day=DAY, firms_status="ok", alerts=(), gdacs_status="ok", day_data=True, times=COMPLETE,
-             wildfires_ok=True):
+             wildfires_ok=None):
+    # wildfires_ok None: no such key, as when GDACS's fetch failed outright (extras empty)
     acq = day if day_data else day + timedelta(days=1)
     firms_rows = _firms_rows(acq, times)
+    extras = {"alerts": list(alerts)}
+    if wildfires_ok is not None:
+        extras["wildfires_ok"] = wildfires_ok
     return {"FIRMS": FetchResult("FIRMS", firms_rows, True, firms_status, None, 0.1),
-            "GDACS": FetchResult("GDACS", [], True, gdacs_status, None, 0.1,
-                                 {"alerts": list(alerts), "wildfires_ok": wildfires_ok})}
+            "GDACS": FetchResult("GDACS", [], True, gdacs_status, None, 0.1, extras)}
 
 
 def _run(db, rows, *, now=NOW, run_id=5, write=True, cfg=CFG, **results_kw):
@@ -499,6 +502,24 @@ def test_failed_wildfire_query_keeps_the_last_known_alerts():
     item = _item(db)
     assert item["severity_level"] == 3 and item["figures"]["gdacs_checked"] is False
     assert item["figures"]["gdacs_wildfire"][0]["id"] == "GDACS-WF-1"
+
+
+@pytest.mark.parametrize("gdacs_status", ["error", "timeout"])
+def test_wildfire_alerts_count_when_only_the_floods_cyclones_query_failed(gdacs_status):
+    # Since 29 Nov 2026 the wildfire query runs even when floods/cyclones fails
+    # (gdacs.fetch_detailed): its alerts are used, so a new alert lifts the state and a
+    # cleared one is dropped, while GDACS itself failed (or timed out) for the run.
+    db = FakeSupabase()
+    _run(db, _events(3), run_id=5, alerts=[_wildfire(1)])
+    _run(db, _events(3), run_id=6, now=NOW + timedelta(hours=6), gdacs_status=gdacs_status,
+         wildfires_ok=True, alerts=[_wildfire(2)])
+    item = _item(db)
+    assert item["severity_level"] == 3 and item["figures"]["gdacs_checked"] is True
+    assert [a["id"] for a in item["figures"]["gdacs_wildfire"]] == ["GDACS-WF-2"]
+
+    _run(db, _events(3), run_id=7, now=NOW + timedelta(hours=12), gdacs_status=gdacs_status, wildfires_ok=True)
+    item = _item(db)
+    assert item["severity_level"] == 1 and item["figures"]["gdacs_wildfire"] == []
 
 
 def test_dry_run_writes_nothing_and_tolerates_a_missing_table():

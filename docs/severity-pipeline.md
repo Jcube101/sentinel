@@ -44,11 +44,12 @@ which no longer does).
 | Fire items close after 5 complete days below Level 2 (`fire.lifecycle.close_after_hours` 120, was 48); close-line hysteresis tested and rejected (*Follow-ups*) | 17 Nov | Replays 2020-2025 and live NRT: reopens within 3 days 40% -> 15% of closes, open items a day 1.8 -> 3.1. Dry run. Live check: items stay open through five quiet days; first closes from 22 Nov |
 | EONET retired: not fetched, its 201 `events` rows kept for good (*Decisions (17 Nov 2026)*) | 17 Nov | Offline tests; dry run (no EONET request, every stage as in edition 85). Live check: edition 86 (18 Nov, 02:30 IST) |
 | An edition fails only when something the desk depends on failed (`DESK_SOURCES`, OpenAQ when the air item fell back to it, a severity stage, the edition's record); other failures still alert (*Decisions (17 Nov 2026)*) | 17 Nov | Offline tests; dry run (exit 0, no closing failure line). Live check: edition 86 |
-| GDACS floods/cyclones query: one retry of a 4xx/5xx answer, a single request after 10 s with no timeout retries of its own (`gdacs.HTTP_ERROR_RETRY_WAIT_S`); if it times out, GDACS fails on the HTTP error; `pipeline_runs.sources.GDACS.parts.floods_cyclones.retried` | 27 Nov | Offline tests; dry run. Cause: edition 114 (27 Nov, 14:30 IST) failed on GDACS after two read timeouts and a 400; edition 115 was fine. Live: `retried` 0 in edition 116 (28 Nov, 02:30 IST; its wildfire and earthquake queries got a 400). GDACS's 400 body is its own database pool timing out (`Timeout expired. ... max pool size was reached`), so the error is transient. Live: edition 119 (29 Nov, 02:30 IST), a 400 after 60 s, the retry 10 s later a 400 after 55 s, so GDACS failed the edition; edition 118 had read the same dates fine and edition 120 did too. A failed query's `retried` isn't in `pipeline_runs` (the fetch raises and its `parts` are lost), only in the log (`retrying once in 10 s`, `the retry answered HTTP 400`) |
+| GDACS floods/cyclones query: one retry of a 4xx/5xx answer, a single request after 10 s with no timeout retries of its own (`gdacs.HTTP_ERROR_RETRY_WAIT_S`; 60 s from 29 Nov, `config.GDACS_HTTP_RETRY_WAIT_S`); if it times out, GDACS fails on the HTTP error; `pipeline_runs.sources.GDACS.parts.floods_cyclones.retried` | 27 Nov | Offline tests; dry run. Cause: edition 114 (27 Nov, 14:30 IST) failed on GDACS after two read timeouts and a 400; edition 115 was fine. Live: `retried` 0 in edition 116 (28 Nov, 02:30 IST; its wildfire and earthquake queries got a 400). GDACS's 400 body is its own database pool timing out (`Timeout expired. ... max pool size was reached`), so the error is transient. Live: edition 119 (29 Nov, 02:30 IST), a 400 after 60 s, the retry 10 s later a 400 after 55 s, so GDACS failed the edition; edition 118 had read the same dates fine and edition 120 did too. A failed query's `retried` isn't in `pipeline_runs` (the fetch raises and its `parts` are lost), only in the log (`retrying once in 10 s`, `the retry answered HTTP 400`); recorded from 29 Nov (below) |
 | USGS window ends at the run's own time: `endtime` to the second, UTC (was today's date, which USGS reads as 00:00 UTC); `starttime` stays a date, 00:00 UTC only widens the 90 days; backfill's own dates unchanged | 27 Nov | Offline test (a quake from earlier today, UTC, is fetched; it fails on the old window); dry run. Cause: every quake item reached the desk a UTC day late, 10-31.5 h after the quake (us6000ud3i: 24 Nov 01:32 UTC, first in edition 108); the `events` rows lagged the same way. GDACS's date-only `toDate` covers the whole day (TC AKVAN-26 began 16 Nov 18:00 UTC and opened in edition 83, run 21:04 UTC that day): no change there. Live check: edition 117's log shows `endtime=2026-11-28T09:...` |
 | GDACS earthquakes no longer fetched: two queries a run (floods/cyclones, wildfires); the quake query fed `events` only (USGS levels quakes) and was a third request on an API whose 400s are its own pool running out. Its rows stay until the 60-day cleanup, archived first (4 in `events`, 5-29 Oct). An event-driven source's empty `events` no longer alerts "never ingested" (`SPARSE_SOURCES`): GDACS's rows are now floods and cyclones only, the newest TC AKVAN-26 (16 Nov), so a quiet stretch could empty them from mid-January | 28 Nov | Offline tests; dry run. Live check: edition 117 has no `parts.earthquakes` |
 | GDACS wildfire query: the same one retry of a 4xx/5xx answer as floods/cyclones (one per query, a single request after 10 s, none on timeouts); if the retry fails too, fire items keep their last known alerts as before; `pipeline_runs.sources.GDACS.parts.wildfires.retried`, 1 also when the query still failed (the retry is recorded before its request) | 28 Nov | Offline tests; dry run. Cause: edition 116's wildfire query got a 400 (GDACS's own database pool timing out), so fire items went without that run's alerts. Live check: `parts.wildfires.retried` 0 in edition 117; the retry itself on the next wildfire HTTP error |
 | A GDACS failure fails the edition but alerts only from the second in a row: GDACS's `sources.last_status` from the previous run must be `error` too (`ALERT_ON_SECOND_FAILURE`, *Decisions (29 Nov 2026)*) | 29 Nov | Offline tests: a first failure exits 0 with the edition failed and an open cyclone last-known; a second in a row, or a first one alongside any other failure, exits 1. A dry run with GDACS forced to fail read GDACS's `ok` from edition 120 and exited 0. Live check: the next GDACS failure |
+| GDACS queries independent: the wildfire query runs even when floods/cyclones failed, and its alerts are kept (`fetchers.PartialFetch`; the fire desk reads `wildfires_ok`, not GDACS's status); `parts` for every query, failed ones included (status, error, retried); the HTTP-error retry waits 60 s (`config.GDACS_HTTP_RETRY_WAIT_S`, was 10 s). Edition status rules unchanged | 29 Nov | Offline tests, failing on the old code (the wildfire query never asked, no parts in the record, the fire desk dropping the alerts, a 10 s wait); dry run. A dry run with the floods/cyclones request forced to answer 400 waited 60 s, retried, ran wildfires (164 features, 14 India alerts kept) and would have recorded both queries' parts, the edition failed without an alert. Live check: the next floods/cyclones failure's `parts` |
 | Only Orange and Red GDACS wildfire alerts lift a fire state to Level 3 (`fire.gdacs_wildfire_alert_levels`); Green alerts are dropped | 15 Nov | Dry run: Madhya Pradesh (Level 3 since edition 59 on Green alerts, 0.88× norm) de-escalates to Level 1. Live check: pending |
 
 ## The problem
@@ -450,7 +451,8 @@ GDACS, 114 and 119, and neither was followed by another (115 and 120 were ok). E
 wildfire and earthquake queries also got a 400, which didn't fail it.
 
 1. **Still a failed edition.** A failed GDACS fetch still marks the edition failed, and
-   flood and cyclone items stay last-known (fire items keep their last known alerts).
+   flood and cyclone items stay last-known (fire items keep their last known alerts
+   only if the wildfire query failed too: point 5).
 2. **The alert waits for a second.** The run exits 1, so systemd sends the OnFailure
    alert, only if GDACS's `sources.last_status` from the previous run is `error` too. It
    is read right after the fetchers, before this run records its own, the same way FIRMS's
@@ -464,6 +466,18 @@ wildfire and earthquake queries also got a 400, which didn't fail it.
 4. **The last log line** names it: `run: edition N failed (desk sources failed: GDACS);
    no alert: GDACS did not fail in the previous run`. Such an edition shows only in the
    log and in `pipeline_runs.status`.
+5. **The two queries are independent** (later the same day). The wildfire query runs even
+   when floods and cyclones failed. `gdacs.fetch_detailed()` then raises
+   `fetchers.PartialFetch` with the wildfire alerts and both queries' parts, and
+   `pipeline._run_fetcher` classifies GDACS on the floods and cyclones error (a timeout
+   stays soft) while keeping the rest. The fire desk takes the wildfire alerts whenever
+   that query answered (`wildfires_ok`), whatever GDACS's status. Each query is still all
+   or nothing. The run record has every query's parts, failed ones included (status,
+   error, retried); until then a failed floods and cyclones query left none, so edition
+   119's retry is only in the log. The cost: with GDACS hanging, the wildfire query's own
+   timeouts now follow (up to ~5 min more: 3 tries of 90 s).
+6. **The HTTP-error retry waits 60 s** (`config.GDACS_HTTP_RETRY_WAIT_S`; 10 s in
+   `gdacs.py` until then). In edition 119 the retry, 10 s after a 400, got the same 400.
 
 ## Follow-ups (not scheduled)
 First listed 21 Oct 2026, when the spec was completed; reviewed 30 Oct 2026.
@@ -514,10 +528,9 @@ First listed 21 Oct 2026, when the spec was completed; reviewed 30 Oct 2026.
 - **GDACS's wildfire query:** watch how often it fails, and how often its retry helps
   (`pipeline_runs.sources.GDACS.parts.wildfires`, `retried` from 28 Nov 2026); it can't fail
   the run. The earthquake query was dropped on 28 Nov 2026.
-- **A failed floods and cyclones query keeps no `parts`:** `gdacs.fetch_detailed()`
-  raises, so the edition's `sources.GDACS` has no `parts` and its `retried` is recorded
-  only when the query ends ok. Edition 119's retry is only in the log. Keep `parts` on a
-  failure if retries are to be counted from `pipeline_runs`.
+- **GDACS's 60 s retry:** watch whether it helps where 10 s didn't (edition 119),
+  from `pipeline_runs.sources.GDACS.parts.<query>.retried` and `status`, now recorded
+  for failed queries too.
 - **Cyclone reopening:** a closed cyclone reopens on a new advisory. Tested offline only;
   no storm has reopened yet.
 - **Not yet exercised live** (tested offline and in dry runs): the air fallback's guard
@@ -528,6 +541,8 @@ First listed 21 Oct 2026, when the spec was completed; reviewed 30 Oct 2026.
   (29 Oct 2026): complete fire days*, 4). Not seen so far.
 
 ### Done
+- **A failed floods and cyclones query kept no `parts`** (listed 29 Nov 2026): recorded
+  since 29 Nov 2026, with the wildfire query run anyway (*Decisions (29 Nov 2026)*, 5).
 - **Frontend:** the Situation Report reads the desk tables and has been live since 29 Oct
   2026 (docs/situation-report-plan.md), with the About-page credits. The two pipeline
   changes that went in with it: the wind speed in the cyclone reason (29 Oct, Part B) and

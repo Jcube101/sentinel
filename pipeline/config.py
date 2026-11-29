@@ -25,6 +25,11 @@ LONG_RETENTION_DAYS = 365   # USGS (EONET's rows, read until 17 Nov 2026, are ke
 # finish. With GDACS down, its 3 tries now take ~5 min instead of ~2.
 GDACS_READ_TIMEOUT_S = 90
 
+# Wait (s) before GDACS's one retry of an HTTP error (4xx/5xx), per query
+# (fetchers/gdacs.py). GDACS's 400s are its own database pool timing out. 10 s
+# until 29 Nov 2026: in edition 119 the retry, 10 s after a 400, got the same 400.
+GDACS_HTTP_RETRY_WAIT_S = 60
+
 # India bounding box
 INDIA_BBOX = {
     "west": 68.7,

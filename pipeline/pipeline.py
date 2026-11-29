@@ -15,7 +15,7 @@ import notify
 import runs
 import severity_config
 from config import LONG_RETENTION_DAYS, SHORT_RETENTION_DAYS, SUPABASE_SERVICE_KEY, SUPABASE_URL
-from fetchers import firms, gdacs, openaq, usgs
+from fetchers import PartialFetch, firms, gdacs, openaq, usgs
 
 # journald on this host evicts entries after a few hours (unrelated services
 # flood it), so a once- or thrice-daily job's logs are gone before anyone can
@@ -137,25 +137,27 @@ def _run_fetcher(name: str, module) -> runs.FetchResult:
 
     result.ok is False when the source should fail the run; result.status
     (ok | empty | timeout | error) feeds the per-source freshness record.
+    A PartialFetch is classified on its cause, and keeps the rows and extras it
+    carries (GDACS: the wildfire query's alerts and both queries' parts).
     """
     t0 = time.monotonic()
-    rows, extras, error, timed_out = [], {}, None, False
+    rows, extras, error = [], {}, None
     try:
         # fetch_detailed() = (rows, side data for later stages), when a fetcher has it
         fetch_detailed = getattr(module, "fetch_detailed", None)
         rows, extras = fetch_detailed() if fetch_detailed else (module.fetch(), {})
         logger.info("%s: fetched %d rows", name, len(rows))
-    except requests.exceptions.Timeout as exc:
-        error, timed_out = exc, True
-        if name in SOFT_TIMEOUT_SOURCES:
-            logger.warning("%s: timed out, skipping this run (not a failure) — %s", name, exc)
-        elif name in FAIL_ON_SECOND_TIMEOUT:
-            logger.warning("%s: timed out — %s", name, exc)  # _tolerate_first_timeouts() decides
-        else:
-            logger.error("%s: fetcher raised an exception — %s", name, exc)
+    except PartialFetch as exc:
+        rows, extras, error = exc.rows, exc.extras, exc.cause
     except Exception as exc:
         error = exc
-        logger.error("%s: fetcher raised an exception — %s", name, exc)
+    timed_out = isinstance(error, requests.exceptions.Timeout)
+    if timed_out and name in SOFT_TIMEOUT_SOURCES:
+        logger.warning("%s: timed out, skipping this run (not a failure) — %s", name, error)
+    elif timed_out and name in FAIL_ON_SECOND_TIMEOUT:
+        logger.warning("%s: timed out — %s", name, error)  # _tolerate_first_timeouts() decides
+    elif error is not None:
+        logger.error("%s: fetcher raised an exception — %s", name, error)
     ok, status = runs.classify(name, rows, error, timed_out, name in SOFT_TIMEOUT_SOURCES)
     return runs.FetchResult(
         name=name, rows=rows, ok=ok, status=status,

@@ -5,8 +5,9 @@ from datetime import datetime, timedelta, timezone
 import requests
 from dateutil import parser as dateutil_parser
 
+from fetchers import PartialFetch
 from fetchers.http import DEFAULT_TIMEOUT_S, get_with_retry
-from config import GDACS_READ_TIMEOUT_S, INDIA_BBOX, SHORT_RETENTION_DAYS
+from config import GDACS_HTTP_RETRY_WAIT_S, GDACS_READ_TIMEOUT_S, INDIA_BBOX, SHORT_RETENTION_DAYS
 
 logger = logging.getLogger(__name__)
 
@@ -25,10 +26,16 @@ MAX_PAGES = 50
 #                           failure is GDACS's failure for the run; an HTTP
 #                           error (4xx/5xx) is retried once first.
 #   wildfires        WF     the fire desk's forest-fire trigger: ~2 pages
-#                           (Indonesia's wildfires match country=IND). All or
-#                           nothing; a failure leaves fire items their last
-#                           known alerts, and the run goes on. An HTTP error
-#                           is retried once first (since 28 Nov 2026).
+#                           (Indonesia's wildfires match country=IND). A
+#                           failure leaves fire items their last known alerts,
+#                           and the run goes on. An HTTP error is retried once
+#                           first (since 28 Nov 2026).
+# Each query is all or nothing (a failed one keeps none of its pages), and the two
+# are independent (since 29 Nov 2026): a failed floods/cyclones query no longer stops
+# the wildfire query. fetch_detailed then raises PartialFetch, carrying the wildfire
+# result and both queries' parts, so the fire desk keeps that run's alerts and the
+# run record shows each query's status, error and retry. Until then it raised the
+# query's error at once, and the record had no parts (edition 119, 29 Nov 2026).
 # Until 28 Nov 2026 a third query fetched earthquakes (EQ), ~220 features in 3
 # pages, for the events table only: USGS levels the desk's quakes and nothing
 # read GDACS's. It was one more request on a busy API (its 400s are its own
@@ -40,9 +47,10 @@ MAX_PAGES = 50
 # the desk everything. Each query also keeps only its own types, in case the
 # filter is ignored again.
 
-# Each query retries one HTTP error (4xx/5xx), with one more request after this
-# wait. Edition 114 (27 Nov 2026) lost GDACS to a single 400: two read timeouts,
-# then a 400 from the third try; the next run's query was fine. In edition 116 the
+# Each query retries one HTTP error (4xx/5xx), with one more request after
+# config.GDACS_HTTP_RETRY_WAIT_S (60 s; 10 s until 29 Nov 2026, when edition 119's
+# retry met the same 400). Edition 114 (27 Nov 2026) lost GDACS to a single 400: two
+# read timeouts, then a 400 from the third try; the next run's query was fine. In edition 116 the
 # wildfire query got a 400 (GDACS's body: its database pool timed out), and fire
 # items kept their last known alerts. Timeouts get no retry of this kind
 # (get_with_retry already gives them three tries of up to 90 s), and the retry
@@ -50,8 +58,8 @@ MAX_PAGES = 50
 # query. If the retry times out, the query fails on the HTTP error, as it did
 # without the retry (for floods/cyclones that fails GDACS: a GDACS timeout alone
 # is soft, pipeline.SOFT_TIMEOUT_SOURCES). Recorded as parts.<query>.retried
-# (0 or 1): floods/cyclones since 27 Nov 2026, wildfires since 28 Nov.
-HTTP_ERROR_RETRY_WAIT_S = 10
+# (0 or 1): floods/cyclones since 27 Nov 2026 (in the run record only when the query
+# ended ok until 29 Nov), wildfires since 28 Nov.
 
 # WF and unknown types map to None → excluded from results.
 # WF (wildfire) is kept out of `events`: EONET, read until 17 Nov 2026, carried
@@ -126,10 +134,10 @@ def _fetch_features(params: dict, label: str, out: list[dict], tally: dict) -> N
     """Fetch every page of results for params into out.
 
     Request/parse failures on any page propagate; out keeps the pages
-    fetched before the failure (no query uses them since the best-effort
-    earthquake query was dropped, 28 Nov 2026).
+    fetched before the failure, and _query drops them (each query is all or
+    nothing).
     The first 4xx/5xx answer gets one more request after
-    HTTP_ERROR_RETRY_WAIT_S, with no timeout retries of its own. tally["retried"]
+    GDACS_HTTP_RETRY_WAIT_S, with no timeout retries of its own. tally["retried"]
     is set to 1 before that request, so a query that still fails records it too.
 
     Each page's time is logged (with retries, and the last request alone) to
@@ -143,8 +151,8 @@ def _fetch_features(params: dict, label: str, out: list[dict], tally: dict) -> N
         if not tally["retried"] and resp.status_code >= 400:
             tally["retried"] = 1
             logger.warning("GDACS: %s page %d: HTTP %d, retrying once in %d s",
-                           label, page, resp.status_code, HTTP_ERROR_RETRY_WAIT_S)
-            time.sleep(HTTP_ERROR_RETRY_WAIT_S)
+                           label, page, resp.status_code, GDACS_HTTP_RETRY_WAIT_S)
+            time.sleep(GDACS_HTTP_RETRY_WAIT_S)
             try:
                 resp = get_with_retry("GDACS", ENDPOINT, params=page_params, timeout=timeout, timeout_retries=0)
             except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
@@ -170,9 +178,9 @@ def _fetch_features(params: dict, label: str, out: list[dict], tally: dict) -> N
 
 
 def _query(name: str, eventlist: str, params: dict, parts: dict) -> tuple[list[dict], Exception | None]:
-    """One query's features (only its own event types) and its error, if
-    any; records {status, features, duration_s, retried[, error]} in
-    parts[name], retried being the HTTP-error retries made (0 or 1)."""
+    """One query's features (only its own event types; none if it failed) and
+    its error, if any; records {status, features, duration_s, retried[, error]}
+    in parts[name], retried being the HTTP-error retries made (0 or 1)."""
     t0 = time.monotonic()
     got: list[dict] = []
     error = None
@@ -182,7 +190,7 @@ def _query(name: str, eventlist: str, params: dict, parts: dict) -> tuple[list[d
     except Exception as exc:
         error = exc
     types = set(eventlist.split(";"))
-    kept = [f for f in got if (f.get("properties") or {}).get("eventtype") in types]
+    kept = [] if error is not None else [f for f in got if (f.get("properties") or {}).get("eventtype") in types]
     status = "ok" if error is None else ("timeout" if isinstance(error, requests.exceptions.Timeout) else "error")
     parts[name] = {"status": status, "features": len(kept), "duration_s": round(time.monotonic() - t0, 1),
                    "retried": tally["retried"]}
@@ -308,19 +316,25 @@ def _add_tracks(alerts: list[dict], parts: dict) -> None:
 
 
 def fetch(start_date: str | None = None, end_date: str | None = None) -> list[dict]:
-    """Rows for the events table."""
-    return fetch_detailed(start_date, end_date)[0]
+    """Rows for the events table. If the floods/cyclones query fails, raises its own
+    error (backfill.py has no use for the wildfire result)."""
+    try:
+        return fetch_detailed(start_date, end_date)[0]
+    except PartialFetch as failed:
+        raise failed.cause from None
 
 
 def fetch_detailed(start_date: str | None = None, end_date: str | None = None) -> tuple[list[dict], dict]:
     """(events rows, {"alerts", "wildfires_ok", "parts"}) from the two queries above.
 
-    Raises only when the floods/cyclones query fails (GDACS failed for the
-    run). alerts holds every India-affecting FL/TC event and, when
-    wildfires_ok, every WF event (see _to_alert); a current cyclone's alert
-    also has its observed "track" (_storm_track) when GDACS gave it. The events rows come from
-    the floods/cyclones query. parts: each query's status, feature count, time and error,
-    for pipeline_runs.
+    Both queries always run. If the floods/cyclones query fails (GDACS failed for the
+    run), raises PartialFetch with the same (rows, extras), cause being that query's
+    error: no rows and no FL/TC alerts, but the wildfire alerts if that query answered.
+    alerts holds every India-affecting FL/TC event and, when wildfires_ok, every WF
+    event (see _to_alert); a current cyclone's alert also has its observed "track"
+    (_storm_track) when GDACS gave it. The events rows come from the floods/cyclones
+    query. parts: each query's status, feature count, time, retries and error, for
+    pipeline_runs, whether it failed or not.
     """
     params = _build_params(start_date, end_date)
     logger.info(
@@ -330,11 +344,11 @@ def fetch_detailed(start_date: str | None = None, end_date: str | None = None) -
     parts: dict[str, dict] = {}
     floods_cyclones, error = _query("floods_cyclones", "TC;FL", params, parts)
     if error is not None:
-        raise error
+        logger.warning("GDACS: floods/cyclones failed, flood and cyclone items stay last-known; "
+                       "the wildfire query still runs — %s", error)
     wildfires, wf_error = _query("wildfires", "WF", params, parts)
     if wf_error is not None:
         logger.warning("GDACS: wildfire alerts failed, fire items keep their last known alerts — %s", wf_error)
-        wildfires = []
     logger.info("GDACS: received %s", ", ".join(f"{n} {p['features']} ({p['status']})" for n, p in parts.items()))
 
     alerts = {}
@@ -437,8 +451,11 @@ def fetch_detailed(start_date: str | None = None, end_date: str | None = None) -
         "GDACS: transformed %d events (skipped %d that started more than %d days ago), %d India alerts",
         len(events), skipped_old, SHORT_RETENTION_DAYS, len(alerts),
     )
-    return list(events.values()), {"alerts": list(alerts.values()), "wildfires_ok": wf_error is None,
-                                   "parts": parts}
+    rows = list(events.values())
+    extras = {"alerts": list(alerts.values()), "wildfires_ok": wf_error is None, "parts": parts}
+    if error is not None:
+        raise PartialFetch(error, rows=rows, extras=extras)
+    return rows, extras
 
 
 if __name__ == "__main__":

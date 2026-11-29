@@ -126,8 +126,10 @@ backfill.py (one-time)         Pi systemd timer (09:00, 15:00, 21:00 UTC)
   `eventtypes`): floods and cyclones (`TC;FL`, one page, what the desk levels, and the
   only query that can fail GDACS for the run), then wildfires (`WF`). Until 28 Nov 2026
   a third query fetched earthquakes (`EQ`, best effort, for `events` only).
-  `country=IND`, `alertlevel=Green;Orange;Red`, rolling 90-day window. Each query's
-  status, count and time go into `pipeline_runs.sources.GDACS.parts`
+  `country=IND`, `alertlevel=Green;Orange;Red`, rolling 90-day window. The two queries
+  are independent (from 29 Nov 2026): the wildfire query runs even when floods and
+  cyclones failed, and its alerts are kept. Each query's status, count, time, retries
+  and error go into `pipeline_runs.sources.GDACS.parts`, failed queries included
 - **Cyclone advisories:** for each current India cyclone, the event record and its
   advisory timeline (2 requests, best effort): the latest wind, the peak, the observed
   track and the landfall (from 30 Oct 2026)
@@ -135,8 +137,9 @@ backfill.py (one-time)         Pi systemd timer (09:00, 15:00, 21:00 UTC)
 - **Timeouts:** 90 s read timeout for GDACS only (`config.GDACS_READ_TIMEOUT_S`; 30 s
   connect; kept, decided 29 Oct 2026), 3 tries on timeouts and connection errors, each
   page's time logged. A GDACS timeout never fails the run. An HTTP error (4xx/5xx) gets
-  one more request after 10 s, once per query (floods/cyclones from 27 Nov 2026,
-  wildfires from 28 Nov), recorded as `parts.<query>.retried`
+  one more request after 60 s (`config.GDACS_HTTP_RETRY_WAIT_S`; 10 s until 29 Nov
+  2026), once per query (floods/cyclones from 27 Nov 2026, wildfires from 28 Nov),
+  recorded as `parts.<query>.retried`
 - **Note:** Country filter is not strict (it also matches Indonesia) — requires post-fetch bbox filter
 - **Wildfire alerts** are kept out of `events` (EONET carries the same fires); the fire
   desk uses them only to lift a state to Level 3

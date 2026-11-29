@@ -254,15 +254,22 @@ The severity stages keep their own windows: `fire_events` 14 days
   `eventlist` (the API ignores `eventtypes`): floods and cyclones first (~11
   features, one page; what the desk levels, and the only one that can fail GDACS
   for the run; from 27 Nov 2026 a 4xx/5xx answer is retried once, as one request
-  after 10 s, `parts.floods_cyclones.retried`; if the retry times out, GDACS fails on
+  after `config.GDACS_HTTP_RETRY_WAIT_S` (60 s; 10 s until 29 Nov 2026),
+  `parts.floods_cyclones.retried`; if the retry times out, GDACS fails on
   the HTTP error), then wildfires (~2 pages, Indonesia's match `country=IND`; if it
   fails, fire items keep their last known alerts; from 28 Nov 2026 it retries an HTTP
   error the same way, `parts.wildfires.retried`, 1 also when the query still failed).
-  Until 28 Nov 2026 a third query
+  Each query is all or nothing, and the two are independent (from 29 Nov 2026): the
+  wildfire query runs even when floods and cyclones failed, and `fetch_detailed()` then
+  raises `fetchers.PartialFetch` carrying the wildfire alerts and both queries' parts.
+  `pipeline._run_fetcher` classifies GDACS on the floods and cyclones error (a timeout
+  stays soft) and keeps the rest, so the fire desk uses that run's wildfire alerts.
+  `fetch()` alone (backfill) raises the query's own error. Until 28 Nov 2026 a third query
   fetched earthquakes for `events` only (best effort); USGS levels the desk's quakes and
   nothing read GDACS's. Its rows stay in `events` until the 60-day cleanup, archived
-  first like every GDACS row. Each query's status, count and time go into
-  `pipeline_runs.sources.GDACS.parts`. Read timeout `config.GDACS_READ_TIMEOUT_S`, 90 s
+  first like every GDACS row. Each query's status, count, time, retries and error go into
+  `pipeline_runs.sources.GDACS.parts`, failed queries included (until 29 Nov 2026 a failed
+  floods and cyclones query left no parts). Read timeout `config.GDACS_READ_TIMEOUT_S`, 90 s
   (the others keep 30 s); each page's time is logged. GDACS's `events` rows are now only
   floods and cyclones in the India box, so a quiet stretch can leave none: the staleness
   check logs that and doesn't alert (`SPARSE_SOURCES`)
@@ -411,8 +418,9 @@ state's national rank by fire events that day among every state with fires
 (`states_with_fires`; equal counts share a rank, `rank_shared`). Items close after
 `fire.lifecycle.close_after_hours` (120: five days) of complete days below Level 2
 (`figures.quiet_since`). If FIRMS fails, has no rows for yesterday, or
-yesterday is incomplete, open items stay last-known; if GDACS fails, they keep
-their last known alerts.
+yesterday is incomplete, open items stay last-known; if GDACS's wildfire query fails,
+they keep their last known alerts (`wildfires_ok`; since 29 Nov 2026 the wildfire alerts
+count even when GDACS failed on its floods and cyclones query).
 To test threshold changes against the archive before editing
 severity.toml: `tools/replay_fire_levels.py --set fire.<key>=<value>` (usage in
 docs/severity-pipeline.md, *Tuning fire thresholds*).

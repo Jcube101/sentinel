@@ -467,8 +467,11 @@ def run_fire_desk(supabase, run_id: int | None, results: dict, now: datetime, *,
     day = complete_day(now)
     today = now.astimezone(timezone.utc).date()
     firms, gdacs = results["FIRMS"], results.get("GDACS")
-    # GDACS answered, and its wildfire query too (fetchers/gdacs.py)
-    gdacs_good = gdacs is not None and gdacs.status == "ok" and gdacs.extras.get("wildfires_ok", True)
+    # GDACS's wildfire query answered (fetchers/gdacs.py). Since 29 Nov 2026 it runs even
+    # when the floods/cyclones query fails, which fails GDACS for the run, so GDACS's own
+    # status doesn't decide it. Without the flag (GDACS's fetch failed outright, no
+    # extras) it falls back to that status.
+    gdacs_good = gdacs is not None and gdacs.extras.get("wildfires_ok", gdacs.status == "ok")
 
     note, day_spots = None, []
     if firms.status == "empty":
