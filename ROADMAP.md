@@ -112,12 +112,16 @@ None of these is scheduled. Detail in [docs/severity-pipeline.md](docs/severity-
 (*Follow-ups*) and [docs/situation-report-plan.md](docs/situation-report-plan.md)
 (*Open follow-ups*).
 
-- **Fire calibration.** The seasonal norms come from FIRMS's reprocessed archive (SP); the
-  live feed is near-real-time (NRT). Once SP covers Jul–Sep 2026, compare it with the NRT
-  hotspots kept in the local archive and scale the norms if needed. The caps that held
-  satellite-based fire levels at 2 were lifted on 15 Nov (`ratio_level_cap` 3,
-  `near_people_cap` 4; live from edition 83), so any gap between the two now shows in the
-  levels readers see.
+- **Fire calibration: answered for Aug–Sep 2026 (18 Dec); the mask rebuild is next.** NRT
+  and SP agree detection for detection and event for event over the 56 days both cover (2,066
+  vs 2,067 fire events; the levels are identical on all 506 state-days), so the seasonal norms
+  need no scaling. The only drift is the static mask (live +1.6% over the baseline's method,
+  Jharkhand +19%). Once SP covers Oct–Dec 2026 (around mid-January for October and March for
+  December; ask FIRMS's `data_availability`), rebuild the mask with 2026 in it and recheck the
+  Jharkhand coal-belt cells, Bilaspur, Bellary, Dibrugarh (look for oil and gas flaring near
+  Duliajan) and Balaghat (look for the Malanjkhand mine). The caps that held satellite-based
+  fire levels at 2 were lifted on 15 Nov (`ratio_level_cap` 3, `near_people_cap` 4; live from
+  edition 83), so FIRMS-derived fire items reach Level 3, and Level 4 near people.
 - **Fire thresholds and flicker.** 40 fire events / 2× / 6× (15 Nov, from an out-of-sample
   replay of 2020–2025) and the five-day close (17 Nov) are set. Recheck them against a
   month of live data (`tools/replay_fire_levels.py`), with the one untested idea for a

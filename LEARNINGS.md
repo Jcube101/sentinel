@@ -111,15 +111,18 @@ maximum.
 ## FIRMS Has Two Products: NRT and SP
 
 The FIRMS VIIRS NOAA-20 data is available in two products:
-- **NRT (Near Real-Time):** covers only the last ~10 days
-- **SP (Standard Processing):** covers months of history, but has a ~2-month
-  processing lag — data from roughly 2 months ago to today is in a gap where
-  NRT has expired and SP hasn't been processed yet
+- **NRT (Near Real-Time):** covers whatever SP hasn't replaced yet, not a fixed ~10 days.
+  On 17 Dec 2026 it ran from 1 Oct, 78 days back.
+- **SP (Standard Processing):** covers history up to about 2.5 months ago. On 17 Dec 2026
+  it ended at 30 Sep, 79 days behind.
 
-During backfill, use `VIIRS_NOAA20_NRT` for chunks where
-`chunk_start.date() >= (utcnow - 10 days).date()`, and `VIIRS_NOAA20_SP`
-for older chunks. Chunks falling in the SP processing gap (roughly the last
-2 months) will return 0 rows — this is expected and not a bug.
+The two meet without a gap (a one-day request for 1 Oct answered 465 rows from NRT and none from
+SP; 30 Sep the other way round). An earlier version of this note said NRT keeps ~10 days and that
+chunks in the last 2 months return 0 rows from both products; that was wrong when checked on 17 Dec.
+Don't hard-code either window: FIRMS says what it holds,
+`https://firms.modaps.eosdis.nasa.gov/api/data_availability/csv/<MAP_KEY>/VIIRS_NOAA20_SP`
+(and `..._NRT`), one cheap request giving `min_date` and `max_date`. Backfill each chunk from
+the product whose range holds it: SP up to its `max_date`, NRT after.
 
 ---
 

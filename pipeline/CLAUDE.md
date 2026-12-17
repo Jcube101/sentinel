@@ -425,8 +425,8 @@ complete-day snapshot (`restore_complete_levels`), and their fire trend points
 in `desk_watch` are dropped. The level: the day's fire events over the state's norm for
 that week (`data/fire_baseline.csv`), counted from `fire.min_fire_events`
 events; a large fire near a city (`data/india_places.csv`) is Level 4. These
-FIRMS-derived levels are capped at `fire.ratio_level_cap` (3) / `fire.near_people_cap` (4: none) until live
-counts are calibrated against the archive; a current Orange or Red GDACS wildfire alert
+FIRMS-derived levels are capped at `fire.ratio_level_cap` (3) / `fire.near_people_cap` (4: no cap in
+effect); live (NRT) and archive (SP) counts agree, checked for Aug-Sep 2026. A current Orange or Red GDACS wildfire alert
 in the state (never Green) lifts the item to Level 3 regardless. Today's events so far are in
 `figures.today` (marked partial) and never set the level. `figures.state_rank` is the
 state's national rank by fire events that day among every state with fires

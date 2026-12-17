@@ -63,8 +63,9 @@ Spec, decisions, status and follow-ups: `docs/severity-pipeline.md`.
       vacuumed (29–30 Oct)
 - [x] Cyclones close 24 h after their last advisory; latest wind, peak, track and
       landfall from GDACS's advisory timeline (30 Oct, live in edition 32)
-- [ ] Open follow-ups (detail in the spec, *Follow-ups*): fire calibration (live vs
-      archive counts, then the Level 2 cap), fire threshold tuning, static mask gaps,
+- [ ] Open follow-ups (detail in the spec, *Follow-ups*): the static mask rebuild
+      once SP covers Oct–Dec 2026 (the live vs archive fire counts are answered for Aug–Sep),
+      fire threshold tuning, static mask gaps,
       data.gov.in reliability, the cyclone reopen path (tested offline only), and two
       rules not yet exercised live (the air fallback's older-data guard, FIRMS failing
       only on a second timeout)

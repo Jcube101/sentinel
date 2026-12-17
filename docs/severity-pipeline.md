@@ -158,7 +158,8 @@ changed in *Decisions (21 Oct 2026)*, and air reads CPCB's AQI from data.gov.in 
 2. **Calibration cap:** until the live-vs-archive comparison (follow-ups) is done,
    FIRMS-derived fire levels are capped at 2 (`fire.calibration_cap` in `severity.toml`).
    A current Orange or Red GDACS wildfire alert in the state can still lift an item to Level 3. The reason
-   says when the cap lowers a level.
+   says when the cap lowers a level. (Superseded: the caps were lifted on 15 Nov 2026, *Decisions (15 Nov
+   2026)*, and the comparison was answered on 18 Dec 2026, *Follow-ups*, *Done*.)
 3. **Fire thresholds:** at least **25 fire events** before any ratio counts, **Level 2 at 2×**
    the norm, **Level 3 at 4×** (replacing the draft 10 events and 1.25× / 2×). A replay of the
    step-6 rules over the 2024-2025 archive (norms from the same data, so in-sample) showed the
@@ -483,16 +484,25 @@ wildfire and earthquake queries also got a 400, which didn't fail it.
 First listed 21 Oct 2026, when the spec was completed; reviewed 30 Oct 2026.
 
 ### Open
-- **Live vs archive fire counts, then the calibration cap.** The baseline uses the
-  reprocessed FIRMS product (SP), the live feed is near-real-time (NRT). If NRT detects
-  systematically more or fewer hotspots, every `ratio_to_norm` shifts. Only one partial day
-  overlapped in Oct 2026 and FIRMS timed out on it. Once SP covers Jul-Sep 2026 (about 3
-  months after the fact), compare it with the NRT hotspots kept in `sentinel_archive.db` and
-  scale the norm if needed. The archive has them from 14 Jun 2026; since 29 Oct they go
-  there straight from each run's fetch (`archive.store_hotspots()`), not through Supabase's
-  `events`. Then decide whether to raise `fire.calibration_cap` from 2. Until then
-  FIRMS-derived fire items never show above Level 2 (Level 4 "large fire near people"
-  included); only a GDACS wildfire alert lifts a state to Level 3.
+- **Rebuild the static mask once SP covers Oct-Dec 2026** (from the live vs archive count
+  comparison, answered below). On 17 Dec FIRMS's `data_availability` for `VIIRS_NOAA20_SP` ended at
+  30 Sep 2026, 79 days behind; at that lag October should arrive around mid-to-late January 2027
+  and December around mid-to-late March (an estimate: ask the call, which is free, rather than
+  trusting the date). Then pull 2026 with `tools/pull_firms_archive.py`, add 2026 to
+  `fire.static_mask.years` and rebuild (`tools/build_fire_baseline.py`; the norm years stay
+  2023-2025). Recheck these cells, which got past the mask in the live feed (the 11 that burned
+  on 10 or more days from 1 Oct to 16 Dec 2026, found on 17 Dec):
+  - the Jharkhand coal belt: three cells near Hazaribagh (about 23.694-23.698 N, 85.366-85.370 E),
+    two near Ramgarh (23.781 N, 85.572 and 85.576 E) and two near Dhanbad (23.719-23.720 N,
+    86.419-86.421 E);
+  - Bilaspur, Chhattisgarh (21.987, 82.013) and Bellary, Karnataka (15.112, 76.806);
+  - Dibrugarh, Assam (27.221, 95.345): inside an exclusion, but SP still labels its detections
+    static (type 2/3); look for oil and gas flaring near Duliajan;
+  - Balaghat, Madhya Pradesh (21.793, 80.015): also inside an exclusion and still labelled static;
+    look for the Malanjkhand mine.
+  Look at each on satellite imagery before masking it or listing it in
+  `data/static_mask_exclusions.toml`, as on 15 Nov. The same pull lets the NRT vs SP comparison
+  be repeated for Oct-Dec.
 - **Fire hysteresis (decided 17 Nov 2026): tested, rejected; the fix is a longer close clock.**
   Do not rebuild the close line ("held" items, "dip" / "ease" copy). Replayed with
   `tools/replay_fire_levels.py --hysteresis` (2020-2025 leave-one-out, norms 2023-2025
@@ -553,6 +563,19 @@ First listed 21 Oct 2026, when the spec was completed; reviewed 30 Oct 2026.
   (29 Oct 2026): complete fire days*, 4). Not seen so far.
 
 ### Done
+- **Live vs archive fire counts (NRT vs SP), answered for Aug-Sep 2026 (18 Dec 2026).** SP ends at
+  30 Sep 2026 and the local NRT archive holds whole days from 6 Aug, so 56 days (6 Aug-30 Sep)
+  were compared, both clustered and masked as the live desk does. Every NRT detection has an SP
+  detection at the same position (11,772 and 11,776 detections; the minute stamps differ by 1-2
+  minutes). Fire events: NRT 2,066; SP with the mask alone 2,067; SP the way the baseline counts
+  it (`type` 0 only) 2,033. The levels agree on all 506 state-days. So the two products agree and
+  the norms need no scaling. The only drift comes from the mask: the live feed has no `type`, so a
+  static source the mask doesn't know yet counts as fire events. 69 SP type 2/3 detections in 43
+  cells got past it (the ones that keep burning are in the open follow-up; none of their events
+  passed 4 MW, and Jharkhand had at most 3 a day). That puts the live count 1.6% above the
+  baseline's method nationally and 19% above it in Jharkhand (99 events against 83), where on the
+  2024-2025 archive the mask was built from the type filter changes the counts by 0.04%. The caps
+  were lifted on 15 Nov. The rebuild is the open follow-up above.
 - **A failed floods and cyclones query kept no `parts`** (listed 29 Nov 2026): recorded
   since 29 Nov 2026, with the wildfire query run anyway (*Decisions (29 Nov 2026)*, 5).
 - **Frontend:** the Situation Report reads the desk tables and has been live since 29 Oct
