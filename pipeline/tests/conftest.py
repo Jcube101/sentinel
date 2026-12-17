@@ -1,9 +1,11 @@
 """Test-wide guards."""
 import pytest
 
+import alert_log
 import archive
 import config
 import datagov
+import notify
 
 
 @pytest.fixture(autouse=True)
@@ -23,3 +25,12 @@ def no_real_data_gov_in(monkeypatch):
         raise AssertionError("tests must not call data.gov.in; pass get= or feed=")
 
     monkeypatch.setattr(datagov.requests, "get", blocked, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def no_real_alerts(monkeypatch, tmp_path):
+    """No test sends a real alert or writes the Pi's logs/alerts.log: the webhook is unset (a test
+    that wants one sets it and fakes requests.post) and the alert log is a temporary file."""
+    monkeypatch.setattr(notify, "NOTIFY_WEBHOOK_URL", "")
+    monkeypatch.setattr(alert_log, "PATH", str(tmp_path / "alerts.log"))
+    monkeypatch.setattr(alert_log, "current_edition", None)

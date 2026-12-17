@@ -631,3 +631,49 @@ def test_no_alert_on_the_first_edition_or_when_nothing_was_missed(harness, monke
 def test_a_failing_missed_slot_check_never_stops_the_run(harness, monkeypatch):
     monkeypatch.setattr(pipeline.runs, "previous_run_start", lambda *a: 1 / 0)
     assert harness.run() == 0
+
+
+# --- the alert audit trail (alert_log.py, since 18 Dec 2026) -------------------------------
+
+def _alert_lines():
+    import alert_log
+    from pathlib import Path
+    path = Path(alert_log.PATH)
+    return [line.split(" ", 1)[1] for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def test_an_alert_the_run_decides_not_to_send_is_logged_as_suppressed(harness):
+    # The OnFailure unit (notify_failure.py) never runs for it, so the run says so itself.
+    harness.fetchers["GDACS"] = _gdacs_error()
+    assert harness.run() == 0
+    assert _alert_lines() == [
+        'edition=1 outcome=suppressed delivery="-" reason="edition 1 failed (desk sources failed: GDACS); '
+        'no alert: GDACS did not fail in the previous run"']
+    assert harness.run() == 1                   # the second in a row alerts: notify_failure.py logs that one, not the run
+    assert len(_alert_lines()) == 1
+
+
+def test_a_dry_run_writes_no_audit_line(harness):
+    harness.fetchers["GDACS"] = _gdacs_error()
+    harness.run(dry_run=True)
+    assert _alert_lines() == []
+
+
+def test_a_clean_run_writes_no_audit_line(harness):
+    assert harness.run() == 0
+    assert _alert_lines() == []
+
+
+def test_an_alert_inside_a_run_names_the_edition_and_how_it_went(harness, monkeypatch):
+    # The missed-slot alert goes through notify.send_alert like every other: sent, with the run's edition.
+    import notify
+    monkeypatch.setattr(notify, "NOTIFY_WEBHOOK_URL", "https://hooks.example.org/secret")
+    monkeypatch.setattr(notify.requests, "post", lambda *a, **k: SimpleNamespace(status_code=200, raise_for_status=lambda: None))
+    now = datetime.now(timezone.utc)
+    two_days_ago = now.replace(hour=9, minute=0, second=7, microsecond=0) - timedelta(days=2)
+    harness.db.tables["pipeline_runs"] = [{"id": 7, "started_at": two_days_ago.isoformat(), "status": "ok"}]
+    harness.db._next_id["pipeline_runs"] = 8
+    harness.run()
+    (line,) = _alert_lines()
+    assert line.startswith("edition=8 outcome=sent delivery=\"HTTP 200\" reason=\"Sentinel: ") and "missed" in line
+    assert "secret" not in line

@@ -10,6 +10,7 @@ import requests
 from dateutil import parser as dateutil_parser
 from supabase import Client, create_client
 
+import alert_log
 import archive
 import notify
 import runs
@@ -427,6 +428,7 @@ def run(dry_run: bool = False):
         try:
             run_id = runs.start_run(supabase, started_at)
             logger.info("runs: started edition %d", run_id)
+            alert_log.current_edition = run_id   # this run's own alerts (stale data, missed slots) name it
             _alert_missed_slots(supabase, run_id, started_at)
         except Exception as exc:
             logger.error("runs: could not create run record — %s", exc)
@@ -700,11 +702,14 @@ def run(dry_run: bool = False):
     # The last log line, so the failure alert's log tail says what failed.
     edition = f"edition {run_id}" if run_id is not None else "dry run" if dry_run else "run (no edition record)"
     if edition_failed:
-        logger.error("run: %s failed (%s)%s%s", edition,
-                     f"desk sources failed: {', '.join(desk_failed)}" if desk_failed
-                     else "a severity stage or the run record failed, see above",
-                     f"; also {', '.join(alert_only)}" if alert_only else "",
-                     "" if alert else f"; no alert: {', '.join(quiet)} did not fail in the previous run")
+        what = (f"desk sources failed: {', '.join(desk_failed)}" if desk_failed
+                else "a severity stage or the run record failed, see above")
+        also = f"; also {', '.join(alert_only)}" if alert_only else ""
+        no_alert = "" if alert else f"; no alert: {', '.join(quiet)} did not fail in the previous run"
+        logger.error("run: %s failed (%s)%s%s", edition, what, also, no_alert)
+        if not alert and not dry_run:   # the OnFailure alert never runs for this one: say so in the alert log
+            alert_log.record(outcome="suppressed", reason=f"{edition} failed ({what}){also}{no_alert}",
+                             edition=run_id)
     elif alert_only:
         logger.error("run: %s ok (the desk is complete); alerting for: %s", edition, ", ".join(alert_only))
 

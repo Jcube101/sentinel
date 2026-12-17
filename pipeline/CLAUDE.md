@@ -57,6 +57,17 @@ failed (so it alerts) while the others still run.
   (`notify_failure.py`, `OnFailure=` on the service). That alert is a POST to
   `NOTIFY_WEBHOOK_URL`, so it cannot be delivered while the Pi's own network or DNS is down:
   on 6 Nov 2026 two editions (14:30 and 20:30 IST) were lost that way with no message.
+- **Alert log** (since 18 Dec 2026, `alert_log.py`): every alert is one line in
+  `pipeline/logs/alerts.log`, beside pipeline.log and kept out of the journal (which evicts
+  within hours): UTC time, `edition=`, `outcome=` (`sent`: the webhook answered 2xx; `failed`: tried
+  or not configured, not delivered; `suppressed`: the run chose not to alert), `delivery=` (the HTTP
+  status or the error's class, never the webhook URL, which is a secret) and `reason=`. Capped at
+  256 KB, three backups (`alerts.log.1-3`). `notify.send_alert` writes the sent / failed line for every
+  alert, so the OnFailure alert (`notify_failure.py`, which takes the edition and reason from the
+  failed run's own lines in pipeline.log, only those since the unit's start time) and the
+  stale-data and missed-slot alerts inside a run are all there; `pipeline.py` writes the
+  suppressed line (GDACS's first failure in a row, which never reaches `notify_failure.py`). Dry
+  runs write no suppressed line. Tests redirect the file (tests/conftest.py).
 - **Missed editions:** the first run after a gap checks the scheduled slots (09:00, 15:00,
   21:00 UTC, `runs.SCHEDULE_UTC_HOURS`, the same as `sentinel-pipeline.timer`) between the
   previous run record and its own, and sends one alert naming the slots with no

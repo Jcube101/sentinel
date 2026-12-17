@@ -10,15 +10,23 @@ sends one alert with no secrets in it.
 """
 
 import os
+import re
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from notify import send_alert
 
 UNIT = "sentinel-pipeline.service"
 LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "pipeline.log")
 LOG_TAIL_LINES = 20
+RECENT_LINES = 600   # how far back to look for the failed run's own lines (a run logs ~100)
+
+# pipeline.log lines are "2026-12-17T20:33:04 ERROR __main__: <message>", in the Pi's local time.
+_LINE = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d) (\w+) [\w.]+: (.*)$")
+_RUN_LINE = re.compile(r"^run: ((?:edition \d+|dry run|run \(no edition record\)) (?:failed|ok).*)$")
+_STARTED = re.compile(r"^runs: started edition (\d+)$")
+_START_STAMP = re.compile(r"ExecMainStartTimestamp=\S+ (\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)")
 
 
 def _unit_status() -> str:
@@ -44,14 +52,54 @@ def _log_tail(n: int = LOG_TAIL_LINES) -> str:
         return f"(could not read {LOG_FILE}: {exc})"
 
 
+def _recent_lines(n: int = RECENT_LINES) -> list[str]:
+    try:
+        with open(LOG_FILE) as f:
+            return f.readlines()[-n:]
+    except Exception:
+        return []
+
+
+def describe_failure(lines: list[str], status: str) -> tuple[int | None, str]:
+    """(edition, reason) of the run that just failed, for the alert log.
+
+    From the failed run's own lines in pipeline.log: its last "run: edition N failed (...)" line,
+    else its "runs: started edition N" line and last ERROR; only lines from the unit's start
+    (systemctl's ExecMainStartTimestamp, local time like the log), so an earlier run's edition is never
+    named. A process that died before logging anything has neither: edition None, and the
+    reason is what systemd says.
+    """
+    since = None
+    if m := _START_STAMP.search(status):
+        since = datetime.fromisoformat(f"{m.group(1)}T{m.group(2)}") - timedelta(seconds=2)
+    mine = []
+    for line in lines:
+        m = _LINE.match(line.rstrip("\n"))
+        if m and (since is None or datetime.fromisoformat(m.group(1)) >= since):
+            mine.append((m.group(2), m.group(3)))
+    for _, message in reversed(mine):
+        if m := _RUN_LINE.match(message):
+            n = re.match(r"edition (\d+)", m.group(1))
+            return (int(n.group(1)) if n else None), m.group(1)
+    edition = next((int(m.group(1)) for _, msg in reversed(mine) if (m := _STARTED.match(msg))), None)
+    last_error = next((msg for level, msg in reversed(mine) if level == "ERROR"), None)
+    facts = " ".join(f"{k}={v}" for k, v in re.findall(r"^(Result|ExecMainStatus)=(\S+)$", status, re.M))
+    if last_error:
+        return edition, f"no final run line; last error: {last_error}"
+    return edition, f"no final run line in the log ({facts or 'status unknown'})"
+
+
 def main() -> int:
     now = datetime.now(timezone.utc).isoformat()
+    status = _unit_status()
+    edition, reason = describe_failure(_recent_lines(), status)
     body = (
         f"{UNIT} failed at {now}\n\n"
-        f"--- systemctl show ---\n{_unit_status()}\n\n"
+        f"--- systemctl show ---\n{status}\n\n"
         f"--- last {LOG_TAIL_LINES} log lines ---\n{_log_tail()}"
     )
-    send_alert(f"Sentinel pipeline FAILED: {UNIT}", body)
+    # Every alert, sent or not, gets a line in logs/alerts.log (alert_log.py), made by send_alert.
+    send_alert(f"Sentinel pipeline FAILED: {UNIT}", body, edition=edition, reason=reason)
     return 0
 
 
