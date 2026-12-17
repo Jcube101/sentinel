@@ -528,9 +528,21 @@ First listed 21 Oct 2026, when the spec was completed; reviewed 30 Oct 2026.
 - **GDACS's wildfire query:** watch how often it fails, and how often its retry helps
   (`pipeline_runs.sources.GDACS.parts.wildfires`, `retried` from 28 Nov 2026); it can't fail
   the run. The earthquake query was dropped on 28 Nov 2026.
-- **GDACS's 60 s retry:** watch whether it helps where 10 s didn't (edition 119),
-  from `pipeline_runs.sources.GDACS.parts.<query>.retried` and `status`, now recorded
-  for failed queries too.
+- **GDACS's HTTP 400s and the 60 s retry (looked at 17 Dec 2026; decide about 25 Dec).** Nothing
+  we send explains them. Every request has the same shape (`fromDate` = 90 days back and `toDate` =
+  today as `YYYY-MM-DD`, `alertlevel=Green;Orange;Red`, `country=IND`, `eventlist=TC;FL` or `WF`,
+  `pageSize=100`); the logged failures and the successes differ only in the dates, and in 5 of the
+  12 first-attempt 400s since 28 Nov the same request answered 200 a minute later. The older request
+  (`eventtypes=...`) got 400s on 1 and 2 Aug and 23 Oct too. The floods and cyclones 400s arrived 40-74 s
+  into the request (a good answer takes 15 s at the median, 62 s at p90). The one body read so far, in
+  a dry run, is GDACS's own: `{"message":"Timeout expired. The timeout period elapsed prior to obtaining
+  a connection from the pool ..."}`, its database pool. A request GDACS really rejects looks different
+  (a probe with `fromDate=2026-13-45`: a validation body, `errors.fromDate ... is not valid`, within a
+  few seconds). The retry rescued 5 of 11 first-attempt errors that had a 60 s wait (3 of 6 floods and
+  cyclones, 2 of 5 wildfire). From edition 176 every 4xx/5xx answer (also one the retry got past) is in
+  `pipeline_runs.sources.GDACS.parts.<query>.http_errors` (`page`, `attempt`, `status`, `url`, `body`,
+  first 500 characters, `took_s`), and a failed query's last request is `parts.<query>.url`. After a week
+  of them, decide whether to change the retry or what fails an edition; nothing changed yet.
 - **Cyclone reopening:** a closed cyclone reopens on a new advisory. Tested offline only;
   no storm has reopened yet.
 - **Not yet exercised live** (tested offline and in dry runs): the air fallback's guard

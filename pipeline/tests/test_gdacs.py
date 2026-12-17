@@ -38,9 +38,10 @@ def _feature(eventid, eventtype="FL", coords=IN_INDIA, alertlevel="Green",
 
 
 class FakeResponse:
-    def __init__(self, status_code=200, features=None):
+    def __init__(self, status_code=200, features=None, text=""):
         self.status_code = status_code
         self._features = features
+        self.text = text
 
     def raise_for_status(self):
         if self.status_code >= 400:
@@ -490,3 +491,100 @@ def test_no_track_request_for_floods_or_finished_cyclones(fake_api):
     fake_api["pages"] = {FC: [FakeResponse(200, [_india(1, "FL"), finished])]}
     _, extras = gdacs.fetch_detailed()
     assert fake_api["storms"] == [] and "tracks" not in extras["parts"]
+
+
+# --- what GDACS answered (parts.<query>.http_errors, since 18 Dec 2026) -------------------------------------
+
+POOL_BODY = '{"message": "The database pool timed out waiting for a connection"}'
+
+
+def _request_url_for(eventlist, page=1):
+    # The request as the log showed it for edition 175 (17 Dec 2026), whatever the dates.
+    params = gdacs._build_params()
+    return (f"https://www.gdacs.org/gdacsapi/api/events/geteventlist/SEARCH?fromDate={params['fromDate']}"
+            f"&toDate={params['toDate']}&alertlevel=Green%3BOrange%3BRed&country=IND"
+            f"&eventlist={eventlist.replace(';', '%3B')}&pageSize=100&pageNumber={page}")
+
+
+def test_a_failed_query_records_the_url_status_and_start_of_the_body(fake_api):
+    fake_api["pages"] = {FC: [[FakeResponse(400, text=POOL_BODY), FakeResponse(400, text=POOL_BODY)]], WF: [FakeResponse(200, [])]}
+    with pytest.raises(fetchers.PartialFetch) as raised:
+        gdacs.fetch_detailed()
+    fc = raised.value.extras["parts"]["floods_cyclones"]
+    assert fc["url"] == _request_url_for(FC)
+    assert [(e["page"], e["attempt"], e["status"], e["url"], e["body"]) for e in fc["http_errors"]] == [
+        (1, 1, 400, _request_url_for(FC), POOL_BODY), (1, 2, 400, _request_url_for(FC), POOL_BODY)]
+    assert all(isinstance(e["took_s"], float) for e in fc["http_errors"])
+    assert "http_errors" not in raised.value.extras["parts"]["wildfires"]
+
+
+def test_an_error_the_retry_got_past_is_recorded_too(fake_api):
+    # 13 Dec 2026 (edition 162): 400, then 200 for the same request a minute later. The query is ok,
+    # and this is the record that says what the 400 was.
+    fake_api["pages"] = {FC: [[FakeResponse(400, text=POOL_BODY), FakeResponse(200, [_india(1, "FL")])]]}
+    _, extras = gdacs.fetch_detailed()
+    fc = extras["parts"]["floods_cyclones"]
+    assert (fc["status"], fc["retried"]) == ("ok", 1) and "error" not in fc and "url" not in fc
+    assert [(e["attempt"], e["status"], e["body"]) for e in fc["http_errors"]] == [(1, 400, POOL_BODY)]
+
+
+def test_a_clean_query_has_no_error_record(fake_api):
+    fake_api["pages"] = [FakeResponse(200, [_india(1, "FL")])]
+    _, extras = gdacs.fetch_detailed()
+    for part in (extras["parts"]["floods_cyclones"], extras["parts"]["wildfires"]):
+        assert "http_errors" not in part and "url" not in part
+
+
+def test_only_the_first_500_characters_of_the_body_are_kept(fake_api):
+    fake_api["pages"] = {FC: [[FakeResponse(500, text="x" * 900), FakeResponse(500, text="y" * 900)]]}
+    with pytest.raises(fetchers.PartialFetch) as raised:
+        gdacs.fetch_detailed()
+    bodies = [e["body"] for e in raised.value.extras["parts"]["floods_cyclones"]["http_errors"]]
+    assert bodies == ["x" * 500, "y" * 500]
+
+
+def test_the_page_of_a_later_failure_is_recorded(fake_api):
+    fake_api["pages"] = {FC: [_full_page(1, coords=IN_INDIA), [FakeResponse(503), FakeResponse(503, text="busy")]]}
+    with pytest.raises(fetchers.PartialFetch) as raised:
+        gdacs.fetch_detailed()
+    errors = raised.value.extras["parts"]["floods_cyclones"]["http_errors"]
+    assert [(e["page"], e["attempt"], e["status"]) for e in errors] == [(2, 1, 503), (2, 2, 503)]
+    assert errors[0]["url"].endswith("pageNumber=2") and raised.value.extras["parts"]["floods_cyclones"]["url"].endswith("pageNumber=2")
+
+
+def test_a_timeout_records_the_request_it_was_waiting_on(fake_api):
+    fake_api["pages"] = {FC: [requests.exceptions.ReadTimeout("read timed out")]}
+    with pytest.raises(fetchers.PartialFetch) as raised:
+        gdacs.fetch_detailed()
+    fc = raised.value.extras["parts"]["floods_cyclones"]
+    assert fc["status"] == "timeout" and fc["url"] == _request_url_for(FC) and "http_errors" not in fc
+
+
+def test_a_200_that_is_not_json_keeps_the_start_of_what_it_said(fake_api):
+    class NotJson(FakeResponse):
+        def json(self):
+            raise requests.exceptions.JSONDecodeError("Expecting value", "<html>", 0)
+    fake_api["pages"] = {FC: [NotJson(200, text="<html>maintenance</html>")]}
+    with pytest.raises(fetchers.PartialFetch) as raised:
+        gdacs.fetch_detailed()
+    errors = raised.value.extras["parts"]["floods_cyclones"]["http_errors"]
+    assert [(e["status"], e["body"]) for e in errors] == [(200, "<html>maintenance</html>")]
+
+
+def test_a_real_requests_response_gives_its_url_and_body(fake_api, monkeypatch):
+    # The fakes above stand in for requests.Response; check the attributes the record reads on a real one.
+    def real(status, body):
+        r = requests.Response()
+        r.status_code, r._content, r.url = status, body.encode(), _request_url_for(FC)
+        return r
+    fake_api["pages"] = {FC: [[real(400, POOL_BODY), real(400, POOL_BODY)]]}
+    with pytest.raises(fetchers.PartialFetch) as raised:
+        gdacs.fetch_detailed()
+    first = raised.value.extras["parts"]["floods_cyclones"]["http_errors"][0]
+    assert (first["status"], first["url"], first["body"]) == (400, _request_url_for(FC), POOL_BODY)
+
+
+def test_the_error_body_is_logged_too(fake_api, caplog):
+    fake_api["pages"] = {FC: [[FakeResponse(400, text=POOL_BODY), FakeResponse(200, [])]]}
+    gdacs.fetch_detailed()
+    assert "floods/cyclones page 1: HTTP 400 after" in caplog.text and "database pool timed out" in caplog.text

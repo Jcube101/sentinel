@@ -269,7 +269,11 @@ The severity stages keep their own windows: `fire_events` 14 days
   nothing read GDACS's. Its rows stay in `events` until the 60-day cleanup, archived
   first like every GDACS row. Each query's status, count, time, retries and error go into
   `pipeline_runs.sources.GDACS.parts`, failed queries included (until 29 Nov 2026 a failed
-  floods and cyclones query left no parts). Read timeout `config.GDACS_READ_TIMEOUT_S`, 90 s
+  floods and cyclones query left no parts). Every 4xx/5xx answer GDACS gives (also one the
+  retry got past), and a 200 that isn't JSON, is in `parts.<query>.http_errors` (`page`, `attempt`,
+  `status`, `url`, `body` = the first 500 characters, `took_s`; credentials stripped by
+  `runs.redact_part`), and a failed query has `parts.<query>.url`, the last request it made
+  (from 18 Dec 2026). Read timeout `config.GDACS_READ_TIMEOUT_S`, 90 s
   (the others keep 30 s); each page's time is logged. GDACS's `events` rows are now only
   floods and cyclones in the India box, so a quiet stretch can leave none: the staleness
   check logs that and doesn't alert (`SPARSE_SOURCES`)

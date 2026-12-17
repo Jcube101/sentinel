@@ -21,6 +21,10 @@ EVENT_DATA_URL = "https://www.gdacs.org/gdacsapi/api/events/geteventdata"
 PAGE_SIZE = 100
 MAX_PAGES = 50
 
+# A failed GDACS request keeps the start of GDACS's answer in the run record
+# (parts.<query>.http_errors), so its 400s can be read there rather than guessed at.
+ERROR_BODY_CHARS = 500
+
 # Two queries over the same 90-day window, in this order (fetch_detailed):
 #   floods_cyclones  TC;FL  what desk.py levels: ~11 features, one page. Its
 #                           failure is GDACS's failure for the run; an HTTP
@@ -60,6 +64,10 @@ MAX_PAGES = 50
 # is soft, pipeline.SOFT_TIMEOUT_SOURCES). Recorded as parts.<query>.retried
 # (0 or 1): floods/cyclones since 27 Nov 2026 (in the run record only when the query
 # ended ok until 29 Nov), wildfires since 28 Nov.
+# What GDACS answered (since 18 Dec 2026): every 4xx/5xx answer, and a 200 that wasn't JSON, is kept in
+# parts.<query>.http_errors as {page, attempt (1 = the request, 2 = the retry), status, url, body (the
+# first ERROR_BODY_CHARS characters), took_s}, also when the retry then succeeded; a query that failed
+# has parts.<query>.url, the last request it made (a timeout has no answer, only that).
 
 # WF and unknown types map to None → excluded from results.
 # WF (wildfire) is kept out of `events`: EONET, read until 17 Nov 2026, carried
@@ -130,6 +138,24 @@ def _is_closed(props: dict) -> bool:
         return False
 
 
+def _request_url(params: dict) -> str:
+    """The full URL a request with these params goes to (GDACS takes no key, so nothing to hide)."""
+    return requests.Request("GET", ENDPOINT, params=params).prepare().url
+
+
+def _note_http_error(tally: dict, resp, page: int, attempt: int, took_s: float, label: str) -> None:
+    """Keep what GDACS answered when it didn't answer with features (see parts.<query>.http_errors)."""
+    try:
+        body = (resp.text or "")[:ERROR_BODY_CHARS]
+    except Exception:   # an unreadable body must not hide the status
+        body = ""
+    url = getattr(resp, "url", None) or tally["url"]
+    tally["http_errors"].append({"page": page, "attempt": attempt, "status": resp.status_code, "url": url,
+                                 "body": body, "took_s": round(took_s, 1)})
+    logger.warning("GDACS: %s page %d: HTTP %d after %.1f s, body: %s", label, page, resp.status_code, took_s,
+                   " ".join(body[:200].split()) or "(empty)")
+
+
 def _fetch_features(params: dict, label: str, out: list[dict], tally: dict) -> None:
     """Fetch every page of results for params into out.
 
@@ -146,13 +172,17 @@ def _fetch_features(params: dict, label: str, out: list[dict], tally: dict) -> N
     for page in range(1, MAX_PAGES + 1):
         page_params = {**params, "pageSize": PAGE_SIZE, "pageNumber": page}
         timeout = (DEFAULT_TIMEOUT_S, GDACS_READ_TIMEOUT_S)
+        tally["url"] = _request_url(page_params)
         t0 = time.monotonic()
         resp = get_with_retry("GDACS", ENDPOINT, params=page_params, timeout=timeout)
+        if resp.status_code >= 400:
+            _note_http_error(tally, resp, page, 1, time.monotonic() - t0, label)
         if not tally["retried"] and resp.status_code >= 400:
             tally["retried"] = 1
             logger.warning("GDACS: %s page %d: HTTP %d, retrying once in %d s",
                            label, page, resp.status_code, GDACS_HTTP_RETRY_WAIT_S)
             time.sleep(GDACS_HTTP_RETRY_WAIT_S)
+            t_retry = time.monotonic()
             try:
                 resp = get_with_retry("GDACS", ENDPOINT, params=page_params, timeout=timeout, timeout_retries=0)
             except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
@@ -160,6 +190,8 @@ def _fetch_features(params: dict, label: str, out: list[dict], tally: dict) -> N
                 logger.warning("GDACS: %s page %d: the retry failed too — %s", label, page, exc)
                 resp.raise_for_status()
                 raise
+            if resp.status_code >= 400:
+                _note_http_error(tally, resp, page, 2, time.monotonic() - t_retry, label)
             logger.info("GDACS: %s page %d: the retry answered HTTP %d", label, page, resp.status_code)
         took = time.monotonic() - t0
         last = getattr(resp, "elapsed", None)
@@ -168,7 +200,11 @@ def _fetch_features(params: dict, label: str, out: list[dict], tally: dict) -> N
             logger.info("GDACS: %s page %d: no content, %.1f s%s", label, page, took, last_text)
             break
         resp.raise_for_status()
-        page_features = resp.json().get("features", [])
+        try:
+            page_features = resp.json().get("features", [])
+        except ValueError:   # a 200 that isn't JSON: keep what it said
+            _note_http_error(tally, resp, page, 2 if tally["retried"] else 1, time.monotonic() - t0, label)
+            raise
         logger.info("GDACS: %s page %d: %d features, %.1f s%s", label, page, len(page_features), took, last_text)
         out.extend(page_features)
         if len(page_features) < PAGE_SIZE:
@@ -179,12 +215,12 @@ def _fetch_features(params: dict, label: str, out: list[dict], tally: dict) -> N
 
 def _query(name: str, eventlist: str, params: dict, parts: dict) -> tuple[list[dict], Exception | None]:
     """One query's features (only its own event types; none if it failed) and
-    its error, if any; records {status, features, duration_s, retried[, error]}
+    its error, if any; records {status, features, duration_s, retried[, error, url][, http_errors]}
     in parts[name], retried being the HTTP-error retries made (0 or 1)."""
     t0 = time.monotonic()
     got: list[dict] = []
     error = None
-    tally = {"retried": 0}
+    tally = {"retried": 0, "http_errors": [], "url": None}
     try:
         _fetch_features({**params, "eventlist": eventlist}, name.replace("_", "/"), got, tally)
     except Exception as exc:
@@ -196,6 +232,9 @@ def _query(name: str, eventlist: str, params: dict, parts: dict) -> tuple[list[d
                    "retried": tally["retried"]}
     if error is not None:
         parts[name]["error"] = str(error)[:300]
+        parts[name]["url"] = tally["url"]
+    if tally["http_errors"]:   # also when the retry then answered: that is the case worth reading
+        parts[name]["http_errors"] = tally["http_errors"]
     return kept, error
 
 

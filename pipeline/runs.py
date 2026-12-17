@@ -79,6 +79,19 @@ def redact(text: str | None) -> str | None:
     return text[:ERROR_TEXT_LIMIT]
 
 
+def redact_part(part: dict) -> dict:
+    """A GDACS query's parts record with credentials stripped from the text GDACS and the
+    request put in it: its error, the last request's url and every http_errors entry's url and body."""
+    out = dict(part)
+    for field_name in ("error", "url"):
+        if out.get(field_name):
+            out[field_name] = redact(out[field_name])
+    if out.get("http_errors"):
+        out["http_errors"] = [{**e, "url": redact(e.get("url")), "body": redact(e.get("body"))}
+                              for e in out["http_errors"]]
+    return out
+
+
 def _to_datetime(value) -> datetime | None:
     if not value:
         return None
@@ -164,8 +177,7 @@ def source_updates(
         }
         parts = (result.extras or {}).get("parts")
         if parts:  # GDACS: each query's own result (fetchers/gdacs.py)
-            summary[sid]["parts"] = {name: {**p, "error": redact(p.get("error"))} if p.get("error") else dict(p)
-                                     for name, p in parts.items()}
+            summary[sid]["parts"] = {name: redact_part(p) for name, p in parts.items()}
     return updates, summary
 
 

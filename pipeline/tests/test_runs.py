@@ -133,6 +133,22 @@ def test_gdacs_query_parts_reach_the_run_summary_redacted(monkeypatch):
     assert "parts" not in summary["USGS"]
 
 
+def test_gdacs_error_record_is_redacted_in_the_run_summary(monkeypatch):
+    # The record carries GDACS's own text and the request's url into a table anyone can read.
+    monkeypatch.setattr(config, "FIRMS_MAP_KEY", "a" * 32)
+    url = "https://www.gdacs.org/gdacsapi/api/events/geteventlist/SEARCH?fromDate=2026-09-18&api_key=" + "a" * 32
+    parts = {"wildfires": {"status": "error", "features": 0, "duration_s": 3.1, "retried": 1, "error": "400 for url: " + url,
+                           "url": url, "http_errors": [{"page": 1, "attempt": 1, "status": 400, "url": url,
+                                                         "body": "token " + "a" * 32 + " rejected", "took_s": 61.0}]}}
+    result = FetchResult("GDACS", [], True, "ok", None, 5.6, {"alerts": [], "parts": parts})
+    _, summary = _updates([result])
+    wf = summary["GDACS"]["parts"]["wildfires"]
+    assert "a" * 32 not in str(wf)
+    assert wf["url"].endswith("api_key=***") and wf["http_errors"][0]["url"].endswith("api_key=***")
+    assert wf["http_errors"][0]["body"] == "token *** rejected"
+    assert (wf["http_errors"][0]["status"], wf["http_errors"][0]["took_s"], wf["retried"]) == (400, 61.0, 1)
+
+
 def test_openaq_maps_to_sources_id():
     updates, summary = _updates([_result("OpenAQ", [{"recorded_at": NOW.isoformat()}])])
     assert set(updates) == set(summary) == {"OPENAQ"}
