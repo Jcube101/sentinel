@@ -45,6 +45,7 @@ def harness(monkeypatch):
     monkeypatch.setattr(pipeline.archive, "run", lambda: 0)
     monkeypatch.setattr(pipeline, "_cleanup", lambda supabase: None)
     monkeypatch.setattr(pipeline, "_check_staleness", lambda supabase, results: None)
+    monkeypatch.setattr(pipeline, "GDACS_LATE_RETRY_MIN_GAP_S", 0, raising=False)   # the tests do not wait for the late retry
 
     def run(dry_run=False):
         monkeypatch.setattr(pipeline, "FETCHERS", tuple(state.fetchers.items()))
@@ -154,14 +155,6 @@ def test_missing_tables_still_write_events_and_aqi_but_fail_the_run(harness):
     assert len(_ops(harness.db, "aqi_readings", "upsert")) == 1
 
 
-def test_soft_gdacs_timeout_keeps_run_ok_but_not_last_success(harness):
-    harness.fetchers["GDACS"] = _fetcher(exc=requests.exceptions.ReadTimeout("read timed out"))
-    assert harness.run() == 0
-    gdacs = next(r for r in harness.db.rows("sources") if r["id"] == "GDACS")
-    assert gdacs["last_status"] == "timeout" and "last_success_at" not in gdacs
-    assert harness.db.rows("pipeline_runs")[0]["status"] == "ok"
-
-
 def _firms_timeout():
     return _fetcher(exc=requests.exceptions.ReadTimeout("read timed out"))
 
@@ -248,84 +241,127 @@ def test_a_desk_source_error_fails_the_edition(harness, caplog, source):
     assert caplog.messages[-1] == f"run: edition 1 failed (desk sources failed: {source})"
 
 
-# GDACS's floods and cyclones query (the one that can fail GDACS) answering HTTP 400 after
-# its one retry, as in editions 114 and 119.
+# --- GDACS: a failed query makes it stale for the run, never fails the edition (since 21 Dec 2026) ---------
+# Its floods and cyclones query answering HTTP 400 (GDACS's own database pool timing out), as in
+# editions 114, 119, 176 and 182-184.
 def _gdacs_error():
     return _fetcher(exc=requests.exceptions.HTTPError("400 Client Error: Bad Request"))
 
 
-def test_a_first_gdacs_failure_fails_the_edition_without_an_alert(harness, caplog):
-    harness.fetchers["GDACS"] = _gdacs_error()
-    assert harness.run() == 0                                  # no OnFailure alert
-    run = harness.db.rows("pipeline_runs")[0]
-    assert run["status"] == "failed" and run["sources"]["GDACS"]["status"] == "error"
-    gdacs = next(r for r in harness.db.rows("sources") if r["id"] == "GDACS")
-    assert gdacs["last_status"] == "error"                     # what the next run compares with
-    assert caplog.messages[-1] == ("run: edition 1 failed (desk sources failed: GDACS); "
-                                   "no alert: GDACS did not fail in the previous run")
+def _gdacs_timeout():
+    return _fetcher(exc=requests.exceptions.ReadTimeout("read timed out"))
 
 
-def test_a_second_gdacs_failure_in_a_row_alerts(harness, caplog):
-    harness.fetchers["GDACS"] = _gdacs_error()
-    assert [harness.run(), harness.run()] == [0, 1]
-    assert [r["status"] for r in harness.db.rows("pipeline_runs")] == ["failed", "failed"]
-    assert caplog.messages[-1] == "run: edition 2 failed (desk sources failed: GDACS)"
+def _ago(hours):
+    return (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
 
 
-def test_a_good_gdacs_fetch_in_between_starts_the_count_again(harness):
-    good, codes = harness.fetchers["GDACS"], []
-    for fetcher in (_gdacs_error(), good, _gdacs_error()):
-        harness.fetchers["GDACS"] = fetcher
-        codes.append(harness.run())
-    assert codes == [0, 0, 0]
-    assert [r["status"] for r in harness.db.rows("pipeline_runs")] == ["failed", "ok", "failed"]
+def _gdacs_row(harness):
+    return next(r for r in harness.db.rows("sources") if r["id"] == "GDACS")
 
 
-def test_a_gdacs_failure_after_a_soft_timeout_is_a_first_failure(harness):
-    # A GDACS timeout never fails an edition, so it isn't a failure to count.
-    codes = []
-    for fetcher in (_fetcher(exc=requests.exceptions.ReadTimeout("read timed out")), _gdacs_error()):
-        harness.fetchers["GDACS"] = fetcher
-        codes.append(harness.run())
-    assert codes == [0, 0]
-    assert [r["status"] for r in harness.db.rows("pipeline_runs")] == ["ok", "failed"]
+def _gdacs_state(harness, *, status="ok", answered_h_ago=6, tried_h_ago=6):
+    """The GDACS sources row as the previous run left it."""
+    _gdacs_row(harness).update(last_status=status, last_success_at=_ago(answered_h_ago),
+                               last_attempt_at=_ago(tried_h_ago))
 
 
-def test_a_first_gdacs_failure_still_alerts_with_another_desk_failure(harness):
-    harness.fetchers["GDACS"] = _gdacs_error()
-    harness.fetchers["USGS"] = _fetcher(exc=RuntimeError("500 Server Error"))
-    assert harness.run() == 1
-    assert harness.db.rows("pipeline_runs")[0]["status"] == "failed"
+def _hours_pass(harness, hours):
+    """The next run is `hours` later: the row's times, written by earlier runs, are that much older."""
+    row = _gdacs_row(harness)
+    for column in ("last_success_at", "last_attempt_at"):
+        row[column] = (datetime.fromisoformat(row[column]) - timedelta(hours=hours)).isoformat()
 
 
-def test_a_first_gdacs_failure_still_alerts_with_an_alert_only_failure(harness, caplog):
-    harness.fetchers["GDACS"] = _gdacs_error()
-    harness.db.missing = {"aqi_readings"}
-    assert harness.run() == 1
-    assert caplog.messages[-1] == "run: edition 1 failed (desk sources failed: GDACS); also aqi_readings upsert"
-
-
-def test_a_gdacs_failure_alerts_when_the_previous_status_cannot_be_read():
-    class Unreachable:
-        def table(self, name):
-            raise RuntimeError("supabase unreachable")
-
-    result = pipeline.runs.FetchResult("GDACS", [], False, "error", "400 Client Error", 125.0)
-    assert pipeline._first_failures(Unreachable(), {"GDACS": result}) == set()
-
-
-def test_a_gdacs_failure_alerts_when_there_is_no_sources_row():
-    result = pipeline.runs.FetchResult("GDACS", [], False, "error", "400 Client Error", 125.0)
-    assert pipeline._first_failures(FakeSupabase({"sources": []}), {"GDACS": result}) == set()
-
-
-def test_a_first_gdacs_failure_keeps_flood_and_cyclone_items_last_known(harness):
+def _tc_alert(**changes):
     alert = {"id": "GDACS-TC-9", "eventtype": "TC", "eventid": 9, "name": "Tropical Cyclone NINE",
              "alertlevel": "Red", "alertscore": 3.0, "episodeid": 4, "episodealertlevel": "Red",
              "episodealertscore": 3.0, "severity": 180.0, "severity_text": "Very severe", "severity_unit": "km/h",
              "iscurrent": True, "fromdate": NOW_ISO, "todate": NOW_ISO, "datemodified": NOW_ISO,
              "latitude": 18.0, "longitude": 88.0, "countries": ["IND"], "country_names": ["India"], "url": "u"}
-    harness.fetchers["GDACS"] = SimpleNamespace(fetch_detailed=lambda: ([], {"alerts": [alert]}))
+    return {**alert, **changes}
+
+
+def _open_cyclone(harness, **changes):
+    """A cyclone item that opened some editions ago (the desk wrote it in an earlier run)."""
+    row = {"id": "cyclone:GDACS-TC-9", "category": "cyclone", "source": "GDACS", "source_ref": "GDACS-TC-9",
+           "title": "Tropical Cyclone NINE", "place_name": "India", "latitude": 18.0, "longitude": 88.0,
+           "severity_level": 4, "severity_reason": "GDACS Red alert, 180 km/h peak winds", "peak_level": 4,
+           "status": "open", "opened_at": _ago(60), "escalated_at": None, "closed_at": None, "last_known": False,
+           "observed_at": _ago(60), "source_updated_at": _ago(50), "figures": {"episode_id": 4},
+           "first_run_id": 0, "last_run_id": 0, "updated_at": _ago(50)}
+    harness.db.rows("desk_items").append({**row, **changes})
+
+
+def _cyclone(harness):
+    (item,) = harness.db.rows("desk_items")
+    return item
+
+
+@pytest.mark.parametrize("exc, outcome", [(requests.exceptions.HTTPError("400 Client Error: Bad Request"), "error"),
+                                          (requests.exceptions.ReadTimeout("read timed out"), "timeout")])
+def test_a_failed_gdacs_fetch_leaves_the_edition_ok_and_gdacs_stale(harness, caplog, exc, outcome):
+    _gdacs_state(harness, answered_h_ago=6, tried_h_ago=6)
+    answered = _gdacs_row(harness)["last_success_at"]
+    harness.fetchers["GDACS"] = _fetcher(exc=exc)
+    assert harness.run() == 0                                  # no alert, and the edition is ok
+    run = harness.db.rows("pipeline_runs")[0]
+    assert run["status"] == "ok"
+    assert run["sources"]["GDACS"]["status"] == outcome and run["sources"]["GDACS"]["error"]   # what the site words "didn't answer"
+    gdacs = _gdacs_row(harness)
+    assert gdacs["last_status"] == "stale" and gdacs["last_success_at"] == answered   # migration 010's value
+    assert caplog.messages[-1].startswith("run: edition 1 ok (GDACS stale (fetch failed), its items last-known); no alert: "
+                                          "GDACS stale for 6 h (fetch); alerts at 24 h")
+
+
+def test_a_gdacs_failure_after_a_good_fetch_is_stale_not_failed_in_the_run_record(harness):
+    harness.run()
+    harness.fetchers["GDACS"] = _gdacs_error()
+    assert harness.run() == 0
+    assert [r["status"] for r in harness.db.rows("pipeline_runs")] == ["ok", "ok"]
+
+
+def test_a_stale_gdacs_carries_its_items_last_known_and_closes_nothing_for_four_editions(harness):
+    # A cyclone whose last advisory is two days old: the 24 h advisory clock would close it the moment GDACS
+    # answers, but GDACS isn't answering, and missing data is not "advisories stopped". Nothing closes
+    # until it answers, and then on the rules as written.
+    stopped = _alert = _tc_alert(todate=_ago(48))
+    _open_cyclone(harness)
+    _gdacs_state(harness, answered_h_ago=6, tried_h_ago=6)
+    codes = []
+    for i in range(4):
+        harness.fetchers["GDACS"] = _gdacs_error()
+        codes.append(harness.run())
+        item = _cyclone(harness)
+        assert (item["status"], item["severity_level"], item["last_known"]) == ("open", 4, True)
+        _hours_pass(harness, 6)
+    assert codes == [0, 0, 0, 1]                  # only the 4th (24 h without an answer) alerts
+    assert [r["status"] for r in harness.db.rows("pipeline_runs")] == ["ok"] * 4
+    assert {(s["item_id"], s["last_known"], s["change"]) for s in harness.db.rows("desk_item_snapshots")} == {
+        ("cyclone:GDACS-TC-9", True, None)}
+
+    harness.fetchers["GDACS"] = SimpleNamespace(fetch_detailed=lambda: ([], {"alerts": [stopped]}))
+    assert harness.run() == 0                     # GDACS answers: the rules apply as written
+    assert (_cyclone(harness)["status"], _cyclone(harness)["last_known"]) == ("closed", False)
+    assert _gdacs_row(harness)["last_status"] == "ok"
+
+
+def test_a_stale_gdacs_keeps_a_flood_at_its_level_until_it_answers(harness):
+    _open_cyclone(harness, id="flood:GDACS-FL-3", category="flood", source_ref="GDACS-FL-3", severity_level=3,
+                  title="Floods in India", peak_level=3)
+    _gdacs_state(harness)
+    harness.fetchers["GDACS"] = _gdacs_timeout()
+    harness.run()
+    harness.run()
+    flood = _cyclone(harness)
+    assert (flood["status"], flood["severity_level"], flood["last_known"]) == ("open", 3, True)
+    harness.fetchers["GDACS"] = SimpleNamespace(fetch_detailed=lambda: ([], {"alerts": []}))   # answers, flood gone
+    harness.run()
+    assert _cyclone(harness)["status"] == "closed"
+
+
+def test_a_first_gdacs_failure_keeps_flood_and_cyclone_items_last_known(harness):
+    harness.fetchers["GDACS"] = SimpleNamespace(fetch_detailed=lambda: ([], {"alerts": [_tc_alert()]}))
     assert harness.run() == 0
     harness.fetchers["GDACS"] = _gdacs_error()
     assert harness.run() == 0
@@ -336,58 +372,285 @@ def test_a_first_gdacs_failure_keeps_flood_and_cyclone_items_last_known(harness)
     assert [(s["item_id"], s["last_known"]) for s in second] == [("cyclone:GDACS-TC-9", True)]
 
 
-def _partial_gdacs(cause, wildfire_alerts=()):
-    """gdacs.fetch_detailed() when its floods/cyclones query failed (since 29 Nov 2026): the
-    wildfire query still ran, and the exception carries its result and both queries' parts."""
+def test_a_stale_gdacs_does_not_hide_another_desk_failure(harness):
+    _gdacs_state(harness)
+    harness.fetchers["GDACS"] = _gdacs_error()
+    harness.fetchers["USGS"] = _fetcher(exc=RuntimeError("500 Server Error"))
+    assert harness.run() == 1
+    run = harness.db.rows("pipeline_runs")[0]
+    assert run["status"] == "failed"                           # USGS, not GDACS, failed it
+
+
+def test_a_stale_gdacs_still_alerts_with_an_alert_only_failure(harness, caplog):
+    _gdacs_state(harness)
+    harness.fetchers["GDACS"] = _gdacs_error()
+    harness.db.missing = {"aqi_readings"}
+    assert harness.run() == 1
+    assert caplog.messages[-1] == "run: edition 1 ok (GDACS stale (fetch failed), its items last-known); alerting for: aqi_readings upsert"
+
+
+# --- the alert: once GDACS has been stale for 24 h, once per outage -----------------------------------------
+
+def test_gdacs_alerts_once_when_it_passes_24_hours_and_not_again_until_it_has_answered_and_failed_again(harness, caplog):
+    _gdacs_state(harness, answered_h_ago=18, tried_h_ago=18)
+    harness.fetchers["GDACS"] = _gdacs_error()
+    codes = [harness.run()]                                    # stale for 18 h
+    _hours_pass(harness, 8)
+    codes.append(harness.run())                                # 26 h: the first run past 24 h
+    assert caplog.messages[-1] == ("run: edition 2 ok (GDACS stale (fetch failed), its items last-known); "
+                                   "alerting for: GDACS stale for 26 h (fetch)")
+    for _ in range(3):                                         # the rest of the outage
+        _hours_pass(harness, 6)
+        codes.append(harness.run())
+    assert codes == [0, 1, 0, 0, 0]
+    assert caplog.messages[-1].endswith("no alert: GDACS still stale, 44 h (fetch); alerted when it passed 24 h")
+
+    harness.fetchers["GDACS"] = _fetcher([{"id": "GDACS-FL-1", "started_at": NOW_ISO, "raw": {}}])
+    codes = [harness.run()]                                    # it answers: the outage is over
+    harness.fetchers["GDACS"] = _gdacs_error()
+    codes.append(harness.run())                                # fails again, stale for no time yet
+    _hours_pass(harness, 25)
+    codes.append(harness.run())                                # and 24 h on, a new outage alerts again
+    assert codes == [0, 0, 1]
+
+
+def test_every_stale_edition_that_does_not_alert_is_in_the_alert_log(harness):
+    _gdacs_state(harness, answered_h_ago=18, tried_h_ago=18)
+    harness.fetchers["GDACS"] = _gdacs_error()
+    harness.run()
+    _hours_pass(harness, 8)
+    harness.run()                                              # alerts: notify_failure.py logs that one, not the run
+    _hours_pass(harness, 6)
+    harness.run()
+    assert _alert_lines() == [
+        'edition=1 outcome=suppressed delivery="-" reason="edition 1 ok; GDACS stale for 18 h (fetch); alerts at 24 h"',
+        'edition=3 outcome=suppressed delivery="-" reason="edition 3 ok; GDACS still stale, 32 h (fetch); '
+        'alerted when it passed 24 h"']
+
+
+def test_a_gdacs_stale_for_exactly_24_hours_alerts():
+    now = datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc)
+    db = _sources_row(status="ok", answered=now - timedelta(hours=24), tried=now - timedelta(hours=24))
+    assert pipeline._gdacs_staleness(db, _failed_gdacs(), now)["alert"] is True
+
+
+def test_a_gdacs_stale_for_less_than_24_hours_does_not():
+    now = datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc)
+    answered = now - timedelta(hours=23, minutes=59)
+    stale = pipeline._gdacs_staleness(_sources_row(status="ok", answered=answered, tried=answered), _failed_gdacs(), now)
+    assert stale["alert"] is False and stale["queries"] == ["floods/cyclones"]
+
+
+def test_the_run_that_follows_the_alerting_one_does_not_alert():
+    now = datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc)
+    answered = now - timedelta(hours=30)
+    db = _sources_row(status="stale", answered=answered, tried=now - timedelta(hours=6))   # the previous run: 24 h
+    assert pipeline._gdacs_staleness(db, _failed_gdacs(), now)["alert"] is False
+    db = _sources_row(status="stale", answered=answered, tried=now - timedelta(hours=12))   # the previous run: 18 h
+    assert pipeline._gdacs_staleness(db, _failed_gdacs(), now)["alert"] is True
+
+
+def test_a_gdacs_that_never_answered_alerts_once():
+    now = datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc)
+    assert pipeline._gdacs_staleness(_sources_row(status=None, answered=None, tried=None), _failed_gdacs(), now)["alert"]
+    assert not pipeline._gdacs_staleness(_sources_row(status="stale", answered=None, tried=now), _failed_gdacs(), now)["alert"]
+
+
+def test_a_gdacs_that_answered_is_not_stale():
+    result = pipeline.runs.FetchResult("GDACS", [], True, "ok", None, 5.0)
+    assert pipeline._gdacs_staleness(FakeSupabase({"sources": []}), result, datetime.now(timezone.utc)) is None
+
+
+def test_a_stale_gdacs_alerts_when_the_previous_status_cannot_be_read():
+    class Unreachable:
+        def table(self, name):
+            raise RuntimeError("supabase unreachable")
+
+    assert pipeline._gdacs_staleness(Unreachable(), _failed_gdacs(), datetime.now(timezone.utc))["alert"] is True
+
+
+def test_a_stale_gdacs_alerts_when_there_is_no_sources_row():
+    assert pipeline._gdacs_staleness(FakeSupabase({"sources": []}), _failed_gdacs(), datetime.now(timezone.utc))["alert"] is True
+
+
+def _sources_row(*, status, answered, tried):
+    iso = lambda t: t.isoformat() if t else None
+    return FakeSupabase({"sources": [{"id": "GDACS", "last_status": status, "last_success_at": iso(answered),
+                                      "last_attempt_at": iso(tried)}]})
+
+
+def _failed_gdacs(failed=("floods_cyclones",)):
+    parts = {name: {"status": "error" if name in failed else "ok"} for name in ("floods_cyclones", "wildfires")}
+    return pipeline.runs.FetchResult("GDACS", [], True, "error", "400", 5.0, {"parts": parts})
+
+
+# --- one more try, late in the run ------------------------------------------------------------------------------
+
+def _gdacs_that_recovers(*, first_try="400 Client Error", late=None, calls=None):
+    """fetch_detailed() as gdacs.py gives it: the first call raises PartialFetch carrying a resume state; the
+    second, handed that state, answers (late: None) or fails again (late: an exception)."""
+    import fetchers
+
+    calls = calls if calls is not None else []
+    state = object()
+
+    def part(status, attempt, **more):
+        return {"status": status, "features": 0, "duration_s": 3.0, "attempt": attempt, **more}
+
+    def fetch_detailed(resume=None):
+        calls.append(("GDACS", "late retry" if resume is not None else "first try"))
+        if resume is None:
+            parts = {"floods_cyclones": part("error", 1, error=first_try), "wildfires": part("ok", 1)}
+            raise fetchers.PartialFetch(requests.exceptions.HTTPError(first_try), rows=[],
+                                        extras={"alerts": [], "floods_cyclones_ok": False, "wildfires_ok": True,
+                                                "parts": parts, "resume": state})
+        assert resume is state
+        if late is not None:
+            parts = {"floods_cyclones": part("error", 2, error=str(late),
+                                             first_try={"status": "error", "error": first_try, "duration_s": 3.0}),
+                     "wildfires": part("ok", 1)}
+            raise fetchers.PartialFetch(late, rows=[], extras={"alerts": [], "floods_cyclones_ok": False,
+                                                               "wildfires_ok": True, "parts": parts, "resume": state})
+        parts = {"floods_cyclones": part("ok", 2, features=1, first_try={"status": "error", "error": first_try,
+                                                                        "duration_s": 3.0}),
+                 "wildfires": part("ok", 1)}
+        return ([{"id": "GDACS-FL-1", "started_at": NOW_ISO, "raw": {}}],
+                {"alerts": [_tc_alert()], "floods_cyclones_ok": True, "wildfires_ok": True, "parts": parts,
+                 "resume": state})
+    return SimpleNamespace(fetch_detailed=fetch_detailed)
+
+
+def _recording(name, calls, rows):
+    def fetch():
+        calls.append((name, "fetch"))
+        return rows
+    return SimpleNamespace(fetch=fetch)
+
+
+def test_a_failed_gdacs_query_is_tried_again_after_the_other_fetchers_and_the_answer_is_used(harness):
+    calls = []
+    harness.fetchers["FIRMS"] = _recording("FIRMS", calls, [{"id": "FIRMS-1", "started_at": NOW_ISO}])
+    harness.fetchers["GDACS"] = _gdacs_that_recovers(calls=calls)
+    harness.fetchers["USGS"] = _recording("USGS", calls, [{"id": "USGS-1", "started_at": NOW_ISO}])
+    harness.fetchers["OpenAQ"] = _recording("OpenAQ", calls, [])
+    assert harness.run() == 0
+    assert calls == [("FIRMS", "fetch"), ("GDACS", "first try"), ("USGS", "fetch"), ("OpenAQ", "fetch"),
+                     ("GDACS", "late retry")]
+    run = harness.db.rows("pipeline_runs")[0]
+    gdacs = run["sources"]["GDACS"]
+    assert run["status"] == "ok" and gdacs["status"] == "ok"
+    assert (gdacs["parts"]["floods_cyclones"]["attempt"], gdacs["parts"]["wildfires"]["attempt"]) == (2, 1)
+    assert gdacs["parts"]["floods_cyclones"]["first_try"]["error"] == "400 Client Error"
+    assert _gdacs_row(harness)["last_status"] == "ok" and _gdacs_row(harness)["last_success_at"]
+    (events,) = _ops(harness.db, "events", "upsert")
+    assert "GDACS-FL-1" in {e["id"] for e in events}                 # the late answer reached the events write
+    (item,) = harness.db.rows("desk_items")
+    assert (item["id"], item["last_known"]) == ("cyclone:GDACS-TC-9", False)   # and the desk, in this edition
+
+
+def test_the_late_retry_comes_at_least_the_configured_gap_after_the_failed_try(harness, monkeypatch):
+    slept = []
+    monkeypatch.setattr(pipeline, "GDACS_LATE_RETRY_MIN_GAP_S", 180)
+    monkeypatch.setattr(pipeline.time, "sleep", slept.append)
+    harness.fetchers["GDACS"] = _gdacs_that_recovers()
+    harness.run()
+    assert len(slept) == 1 and 170 < slept[0] <= 180            # the rest of the 3 minutes, the other fetchers having taken ~0 s
+
+
+def test_a_gdacs_that_answers_the_first_time_is_not_asked_again(harness):
+    calls = []
+    good = SimpleNamespace(fetch_detailed=lambda resume=None: (calls.append(resume) or [], {"alerts": [], "resume": object()}))
+    harness.fetchers["GDACS"] = good
+    assert harness.run() == 0
+    assert calls == [None]
+
+
+def test_a_late_retry_that_fails_too_leaves_gdacs_stale_and_the_edition_ok(harness, caplog):
+    _gdacs_state(harness)
+    calls = []
+    harness.fetchers["GDACS"] = _gdacs_that_recovers(late=requests.exceptions.HTTPError("503 Service Unavailable"), calls=calls)
+    with caplog.at_level("INFO"):
+        assert harness.run() == 0
+    assert [c[1] for c in calls] == ["first try", "late retry"]
+    run = harness.db.rows("pipeline_runs")[0]
+    gdacs = run["sources"]["GDACS"]
+    assert run["status"] == "ok" and gdacs["status"] == "error" and gdacs["error"] == "503 Service Unavailable"
+    fc = gdacs["parts"]["floods_cyclones"]
+    assert (fc["attempt"], fc["first_try"]["error"]) == (2, "400 Client Error")
+    assert _gdacs_row(harness)["last_status"] == "stale"
+    assert "GDACS: late retry of floods/cyclones: still failing: floods/cyclones" in caplog.messages
+
+
+def _partial_gdacs(cause, wildfire_alerts=(), *, floods_cyclones_ok=False, rows=(), alerts=()):
+    """gdacs.fetch_detailed() when a query failed: the other one ran anyway, and the exception carries
+    its result and both queries' parts."""
     import fetchers
 
     status = "timeout" if isinstance(cause, requests.exceptions.Timeout) else "error"
-    parts = {"floods_cyclones": {"status": status, "features": 0, "duration_s": 125.0, "retried": 1,
-                                 "error": str(cause)},
-             "wildfires": {"status": "ok", "features": len(wildfire_alerts), "duration_s": 9.0, "retried": 0}}
-    extras = {"alerts": list(wildfire_alerts), "wildfires_ok": True, "parts": parts}
+    failed = {"status": status, "features": 0, "duration_s": 90.0, "attempt": 1, "error": str(cause)}
+    answered = {"status": "ok", "features": 1, "duration_s": 9.0, "attempt": 1}
+    parts = ({"floods_cyclones": answered, "wildfires": failed} if floods_cyclones_ok
+             else {"floods_cyclones": failed, "wildfires": {**answered, "features": len(wildfire_alerts)}})
+    extras = {"alerts": [*alerts, *wildfire_alerts], "floods_cyclones_ok": floods_cyclones_ok,
+              "wildfires_ok": not floods_cyclones_ok, "parts": parts}
 
     def fetch_detailed():
-        raise fetchers.PartialFetch(cause, rows=[], extras=extras)
+        raise fetchers.PartialFetch(cause, rows=list(rows), extras=extras)
     return SimpleNamespace(fetch_detailed=fetch_detailed)
 
 
 def test_a_failed_gdacs_query_is_in_the_run_record_with_the_one_that_answered(harness, caplog):
+    _gdacs_state(harness)
     harness.fetchers["GDACS"] = _partial_gdacs(requests.exceptions.HTTPError("400 Client Error: Bad Request"))
-    assert harness.run() == 0                                  # a first failure: no alert
+    assert harness.run() == 0
     run = harness.db.rows("pipeline_runs")[0]
-    assert run["status"] == "failed"                           # edition rules unchanged
+    assert run["status"] == "ok"
     gdacs = run["sources"]["GDACS"]
     assert (gdacs["status"], gdacs["error"]) == ("error", "400 Client Error: Bad Request")
-    assert {n: (p["status"], p["retried"], p.get("error")) for n, p in gdacs["parts"].items()} == {
-        "floods_cyclones": ("error", 1, "400 Client Error: Bad Request"), "wildfires": ("ok", 0, None)}
-    assert "GDACS: fetcher raised an exception — 400 Client Error: Bad Request" in caplog.messages
+    assert {n: (p["status"], p["attempt"], p.get("error")) for n, p in gdacs["parts"].items()} == {
+        "floods_cyclones": ("error", 1, "400 Client Error: Bad Request"), "wildfires": ("ok", 1, None)}
+    assert "GDACS: failed, its items stay last-known (stale) — 400 Client Error: Bad Request" in caplog.messages
 
 
-def test_a_gdacs_timeout_with_wildfires_kept_stays_soft(harness):
+def test_a_gdacs_timeout_with_wildfires_kept_is_stale_too(harness):
+    _gdacs_state(harness)
     harness.fetchers["GDACS"] = _partial_gdacs(requests.exceptions.ReadTimeout("read timed out"))
     assert harness.run() == 0
     run = harness.db.rows("pipeline_runs")[0]
     assert run["status"] == "ok" and run["sources"]["GDACS"]["status"] == "timeout"
     assert run["sources"]["GDACS"]["parts"]["floods_cyclones"]["status"] == "timeout"
+    assert _gdacs_row(harness)["last_status"] == "stale"
 
 
 def test_a_partial_gdacs_failure_keeps_flood_and_cyclone_items_last_known(harness):
     # Only the wildfire query answered: its alerts never stand in for floods and cyclones.
-    alert = {"id": "GDACS-TC-9", "eventtype": "TC", "eventid": 9, "name": "Tropical Cyclone NINE",
-             "alertlevel": "Red", "alertscore": 3.0, "episodeid": 4, "episodealertlevel": "Red",
-             "episodealertscore": 3.0, "severity": 180.0, "severity_text": "Very severe", "severity_unit": "km/h",
-             "iscurrent": True, "fromdate": NOW_ISO, "todate": NOW_ISO, "datemodified": NOW_ISO,
-             "latitude": 18.0, "longitude": 88.0, "countries": ["IND"], "country_names": ["India"], "url": "u"}
-    wildfire = dict(alert, id="GDACS-WF-3", eventtype="WF", eventid=3, name="Forest fire 3", alertlevel="Orange",
-                    episodealertlevel="Orange", severity=None, severity_text=None, severity_unit=None)
-    harness.fetchers["GDACS"] = SimpleNamespace(fetch_detailed=lambda: ([], {"alerts": [alert]}))
+    wildfire = _tc_alert(id="GDACS-WF-3", eventtype="WF", eventid=3, name="Forest fire 3", alertlevel="Orange",
+                         episodealertlevel="Orange", severity=None, severity_text=None, severity_unit=None)
+    harness.fetchers["GDACS"] = SimpleNamespace(fetch_detailed=lambda: ([], {"alerts": [_tc_alert()]}))
     assert harness.run() == 0
     harness.fetchers["GDACS"] = _partial_gdacs(requests.exceptions.HTTPError("400 Client Error"), [wildfire])
     assert harness.run() == 0
     (item,) = harness.db.rows("desk_items")
     assert (item["id"], item["status"], item["severity_level"], item["last_known"]) == (
         "cyclone:GDACS-TC-9", "open", 4, True)
+
+
+def test_a_wildfire_failure_alone_is_stale_but_does_not_freeze_floods_and_cyclones(harness):
+    # The floods/cyclones query answered: those items are fresh (and a stopped cyclone closes on that
+    # data), while the stale wildfire query is recorded and counts toward the 24 h alert.
+    _open_cyclone(harness)
+    _gdacs_state(harness)
+    answered = _tc_alert(todate=_ago(48))                      # advisories stopped two days ago
+    harness.fetchers["GDACS"] = _partial_gdacs(
+        requests.exceptions.HTTPError("400 Client Error"), floods_cyclones_ok=True, alerts=[answered],
+        rows=[{"id": "GDACS-TC-9", "started_at": NOW_ISO, "raw": {}}])
+    assert harness.run() == 0
+    run = harness.db.rows("pipeline_runs")[0]
+    assert run["status"] == "ok" and run["sources"]["GDACS"]["parts"]["wildfires"]["status"] == "error"
+    assert _gdacs_row(harness)["last_status"] == "stale"
+    assert (_cyclone(harness)["status"], _cyclone(harness)["last_known"]) == ("closed", False)
+    (events,) = _ops(harness.db, "events", "upsert")
+    assert "GDACS-TC-9" in {e["id"] for e in events}           # its rows are still stored
 
 
 def _air_summary(source_id):
@@ -642,18 +905,8 @@ def _alert_lines():
     return [line.split(" ", 1)[1] for line in path.read_text().splitlines()] if path.exists() else []
 
 
-def test_an_alert_the_run_decides_not_to_send_is_logged_as_suppressed(harness):
-    # The OnFailure unit (notify_failure.py) never runs for it, so the run says so itself.
-    harness.fetchers["GDACS"] = _gdacs_error()
-    assert harness.run() == 0
-    assert _alert_lines() == [
-        'edition=1 outcome=suppressed delivery="-" reason="edition 1 failed (desk sources failed: GDACS); '
-        'no alert: GDACS did not fail in the previous run"']
-    assert harness.run() == 1                   # the second in a row alerts: notify_failure.py logs that one, not the run
-    assert len(_alert_lines()) == 1
-
-
 def test_a_dry_run_writes_no_audit_line(harness):
+    _gdacs_state(harness)
     harness.fetchers["GDACS"] = _gdacs_error()
     harness.run(dry_run=True)
     assert _alert_lines() == []

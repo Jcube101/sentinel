@@ -20,15 +20,21 @@ LONG_RETENTION_DAYS = 365   # USGS (EONET's rows, read until 17 Nov 2026, are ke
 # Read timeout (s) per GDACS request; other fetchers keep fetchers.http's 30 s.
 # GDACS's search is slow to answer a query it hasn't cached. A page usually
 # took 8-15 s, but in 11 of 14 runs (23-27 Oct 2026) a request ran past 30 s,
-# often the run's first, while the retry came back in seconds. In 5 runs every
-# try timed out and the run had no GDACS data. 90 s lets a slow first request
-# finish. With GDACS down, its 3 tries now take ~5 min instead of ~2.
+# often the run's first, while the retry came back in seconds. 90 s lets a slow first
+# request finish. Since 21 Dec 2026 GDACS has no retry layer under this one (no
+# timeout retries in fetchers.http): a query is one request per page, so a failed
+# one costs at most one read timeout, and the late retry (below) is its second try.
 GDACS_READ_TIMEOUT_S = 90
 
-# Wait (s) before GDACS's one retry of an HTTP error (4xx/5xx), per query
-# (fetchers/gdacs.py). GDACS's 400s are its own database pool timing out. 10 s
-# until 29 Nov 2026: in edition 119 the retry, 10 s after a 400, got the same 400.
-GDACS_HTTP_RETRY_WAIT_S = 60
+# A GDACS query that failed on its first try is tried once more late in the run
+# (pipeline._retry_failed_gdacs), after the other fetchers and at least this many
+# seconds after the failed try (a wait only if they were faster). GDACS's 400s are its
+# own database pool timing out, and a retry 10 or 60 s later often met the same 400.
+GDACS_LATE_RETRY_MIN_GAP_S = 180
+
+# GDACS has been stale (a query failed, even after the late retry) this long, counted
+# from its last good fetch, before a run alerts: once per outage (pipeline._gdacs_staleness).
+GDACS_STALE_ALERT_AFTER_H = 24
 
 # India bounding box
 INDIA_BBOX = {

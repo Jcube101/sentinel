@@ -80,13 +80,14 @@ def fake_api(monkeypatch):
     given as a list answers its requests in turn (the last one repeats).
     sleeps: the waits asked of time.sleep (none are slept).
     """
-    state = {"pages": [], "requested": [], "calls": [], "storms": [], "event_data": None, "timeline": None,
-             "sleeps": []}
+    state = {"pages": [], "requested": [], "calls": [], "storms": [], "storm_calls": [], "event_data": None,
+             "timeline": None, "sleeps": []}
     monkeypatch.setattr(gdacs.time, "sleep", state["sleeps"].append)
 
     def fake_get(source, url, params=None, **kwargs):
         if url != gdacs.ENDPOINT:   # a cyclone's record, then its timeline
             state["storms"].append((url, params))
+            state["storm_calls"].append(kwargs)
             body = state["event_data"] if url == gdacs.EVENT_DATA_URL else state["timeline"]
             if isinstance(body, Exception):
                 raise body
@@ -211,161 +212,172 @@ def test_duplicate_event_across_pages_returned_once(fake_api):
 
 
 def test_floods_cyclones_failure_still_runs_wildfires_and_keeps_them(fake_api):
-    # Edition 119 (29 Nov 2026): floods/cyclones answered 400 twice, the fetch raised, the
+    # Edition 119 (29 Nov 2026): floods/cyclones answered 400, the fetch raised, the
     # wildfire query never ran and the run record kept no parts at all.
-    fake_api["pages"] = {FC: [[FakeResponse(400), FakeResponse(400)]], WF: [FakeResponse(200, [_india(2, "WF")])]}
+    fake_api["pages"] = {FC: [FakeResponse(400)], WF: [FakeResponse(200, [_india(2, "WF")])]}
     with pytest.raises(fetchers.PartialFetch) as raised:
         gdacs.fetch_detailed()
-    assert fake_api["requested"] == [(FC, 1), (FC, 1), (WF, 1)]
+    assert fake_api["requested"] == [(FC, 1), (WF, 1)]                      # one try each
     failed = raised.value
-    assert str(failed.cause) == "HTTP 400" and str(failed) == "HTTP 400"   # GDACS failed for the run
+    assert str(failed.cause) == "HTTP 400" and str(failed) == "HTTP 400"   # GDACS is stale for the run
     assert failed.rows == []                                               # events rows are floods/cyclones only
-    assert [a["id"] for a in failed.extras["alerts"]] == ["GDACS-WF-2"] and failed.extras["wildfires_ok"] is True
+    assert [a["id"] for a in failed.extras["alerts"]] == ["GDACS-WF-2"]
+    assert (failed.extras["floods_cyclones_ok"], failed.extras["wildfires_ok"]) == (False, True)
     fc, wf = failed.extras["parts"]["floods_cyclones"], failed.extras["parts"]["wildfires"]
-    assert (fc["status"], fc["features"], fc["retried"], fc["error"]) == ("error", 0, 1, "HTTP 400")
-    assert (wf["status"], wf["features"], wf["retried"]) == ("ok", 1, 0) and "error" not in wf
+    assert (fc["status"], fc["features"], fc["attempt"], fc["error"]) == ("error", 0, 1, "HTTP 400")
+    assert (wf["status"], wf["features"], wf["attempt"]) == ("ok", 1, 1) and "error" not in wf
 
 
 def test_a_failed_floods_cyclones_query_keeps_none_of_its_pages(fake_api):
-    # All or nothing: page 1 answered, page 2 failed after its retry.
+    # All or nothing: page 1 answered, page 2 failed.
     fake_api["pages"] = {FC: [_full_page(1, coords=IN_INDIA), FakeResponse(500)]}
     with pytest.raises(fetchers.PartialFetch) as raised:
         gdacs.fetch_detailed()
-    assert fake_api["requested"] == [(FC, 1), (FC, 2), (FC, 2), (WF, 1)]
+    assert fake_api["requested"] == [(FC, 1), (FC, 2), (WF, 1)]
     assert raised.value.rows == [] and raised.value.extras["alerts"] == []
     assert raised.value.extras["parts"]["floods_cyclones"]["features"] == 0
 
 
 def test_both_queries_failing_records_both(fake_api):
-    fake_api["pages"] = {FC: [[FakeResponse(503), FakeResponse(400)]], WF: [[FakeResponse(500), FakeResponse(502)]]}
+    fake_api["pages"] = {FC: [FakeResponse(400)], WF: [FakeResponse(502)]}
     with pytest.raises(fetchers.PartialFetch) as raised:
         gdacs.fetch_detailed()
     extras = raised.value.extras
-    assert extras["alerts"] == [] and extras["wildfires_ok"] is False
-    assert {n: (p["status"], p["retried"], p["error"]) for n, p in extras["parts"].items()} == {
+    assert extras["alerts"] == [] and (extras["floods_cyclones_ok"], extras["wildfires_ok"]) == (False, False)
+    assert str(raised.value.cause) == "HTTP 400"          # the floods/cyclones error leads
+    assert {n: (p["status"], p["attempt"], p["error"]) for n, p in extras["parts"].items()} == {
         "floods_cyclones": ("error", 1, "HTTP 400"), "wildfires": ("error", 1, "HTTP 502")}
 
 
 def test_floods_cyclones_timeout_stays_a_timeout_and_wildfires_still_run(fake_api):
-    # pipeline._run_fetcher treats a GDACS timeout as soft (not a run failure).
     fake_api["pages"] = {FC: [requests.exceptions.ReadTimeout("read timed out")],
                          WF: [FakeResponse(200, [_india(2, "WF")])]}
     with pytest.raises(fetchers.PartialFetch) as raised:
         gdacs.fetch_detailed()
     assert isinstance(raised.value.cause, requests.exceptions.Timeout)
-    # No retry of its own: get_with_retry already gave the timeout its three tries of up to 90 s.
     assert _pages(fake_api, FC) == [1] and fake_api["sleeps"] == []
     assert _pages(fake_api, WF) == [1] and [a["id"] for a in raised.value.extras["alerts"]] == ["GDACS-WF-2"]
     fc = raised.value.extras["parts"]["floods_cyclones"]
-    assert (fc["status"], fc["retried"], fc["error"]) == ("timeout", 0, "read timed out")
+    assert (fc["status"], fc["attempt"], fc["error"]) == ("timeout", 1, "read timed out")
 
 
 def test_fetch_alone_raises_the_queries_own_error(fake_api):
     # fetch() (events rows only, used by backfill.py) has no use for the partial result.
-    fake_api["pages"] = {FC: [[FakeResponse(400), FakeResponse(400)]]}
+    fake_api["pages"] = {FC: [FakeResponse(400)]}
     with pytest.raises(RuntimeError, match="HTTP 400"):
         gdacs.fetch()
 
 
-def test_an_http_error_retry_waits_a_minute(fake_api):
-    # 10 s until 29 Nov 2026: the retry in edition 119 met the same 400 (GDACS's pool still full).
-    fake_api["pages"] = {FC: [[FakeResponse(400), FakeResponse(200, [_india(1, "FL")])]]}
+def test_fetch_alone_does_not_fail_on_the_wildfire_query(fake_api):
+    fake_api["pages"] = {FC: [FakeResponse(200, [_india(1, "FL")])], WF: [FakeResponse(500)]}
+    assert [e["id"] for e in gdacs.fetch()] == ["GDACS-FL-1"]
+
+
+def test_a_wildfire_failure_alone_is_a_partial_fetch_that_keeps_the_floods_and_cyclones(fake_api):
+    # GDACS is stale when either query fails (since 21 Dec 2026), but the floods/cyclones that answered stay.
+    fake_api["pages"] = {FC: [FakeResponse(200, [_india(1, "TC")])], WF: [FakeResponse(400)]}
+    with pytest.raises(fetchers.PartialFetch) as raised:
+        gdacs.fetch_detailed()
+    assert str(raised.value.cause) == "HTTP 400"
+    assert [r["id"] for r in raised.value.rows] == ["GDACS-TC-1"]
+    assert [a["id"] for a in raised.value.extras["alerts"]] == ["GDACS-TC-1"]
+    assert (raised.value.extras["floods_cyclones_ok"], raised.value.extras["wildfires_ok"]) == (True, False)
+
+
+# --- one retry layer: every request a single try, and a late retry of the failed query -------------------
+
+def test_every_gdacs_request_is_a_single_try(fake_api):
+    # fetchers.http would give a timeout three tries of up to 90 s; the late retry is the second try.
+    _serve_track(fake_api)
+    fake_api["pages"] = {FC: [FakeResponse(200, [_india(1, "TC")])], WF: [FakeResponse(200, [])]}
     gdacs.fetch_detailed()
-    assert fake_api["sleeps"] == [60]
-    assert config.GDACS_HTTP_RETRY_WAIT_S == 60
+    assert fake_api["calls"] and fake_api["storm_calls"]
+    assert all(c["timeout_retries"] == 0 for c in fake_api["calls"] + fake_api["storm_calls"])
 
 
-def test_floods_cyclones_retries_an_http_error_once(fake_api, caplog):
-    # Edition 114 (27 Nov 2026): two read timeouts, then a 400, and the run lost GDACS;
-    # the next run's query was fine.
-    fake_api["pages"] = {FC: [[FakeResponse(400), FakeResponse(200, [_india(1, "TC")])]]}
+def test_the_http_layer_makes_one_request_per_failed_try(monkeypatch):
+    # The real fetchers.http under gdacs: before, a timeout was tried three times (5 s and 15 s apart).
+    import time
+    from fetchers import http
+    requested, slept = [], []
+
+    def timing_out(url, **kwargs):
+        requested.append(url)
+        raise requests.exceptions.ReadTimeout("read timed out")
+
+    monkeypatch.setattr(http.requests, "get", timing_out)
+    monkeypatch.setattr(time, "sleep", slept.append)
+    with pytest.raises(fetchers.PartialFetch):
+        gdacs.fetch_detailed()
+    assert len(requested) == 2 and slept == []      # one request per query, no backoff between tries
+
+
+def test_an_http_error_is_not_retried_inside_the_fetch(fake_api):
+    # Until 21 Dec 2026 a 4xx/5xx was retried once after 60 s inside the query; the late retry replaces it.
+    fake_api["pages"] = {FC: [[FakeResponse(400), FakeResponse(200, [_india(1, "FL")])]]}
+    with pytest.raises(fetchers.PartialFetch):
+        gdacs.fetch_detailed()
+    assert _pages(fake_api, FC) == [1] and fake_api["sleeps"] == []
+    assert not hasattr(config, "GDACS_HTTP_RETRY_WAIT_S")
+
+
+def test_the_late_retry_runs_only_the_query_that_failed(fake_api, caplog):
+    fake_api["pages"] = {FC: [[FakeResponse(400, text=POOL_BODY), FakeResponse(200, [_india(1, "TC")])]],
+                         WF: [FakeResponse(200, [_india(2, "WF")])]}
+    with pytest.raises(fetchers.PartialFetch) as raised:
+        gdacs.fetch_detailed()
+    first = raised.value.extras
+    assert first["alerts"][0]["id"] == "GDACS-WF-2" and first["resume"] is not None
     with caplog.at_level("INFO", logger="fetchers.gdacs"):
-        rows, extras = gdacs.fetch_detailed()
-    assert [a["id"] for a in extras["alerts"]] == ["GDACS-TC-1"]
-    assert _pages(fake_api, FC) == [1, 1]
-    first, retry = fake_api["calls"][0], fake_api["calls"][1]
-    assert retry["params"] == first["params"] and retry["timeout"] == first["timeout"]
-    assert retry["timeout_retries"] == 0 and "timeout_retries" not in first   # the retry is one request
-    assert fake_api["sleeps"] == [config.GDACS_HTTP_RETRY_WAIT_S]
-    fc = extras["parts"]["floods_cyclones"]
-    assert (fc["status"], fc["features"], fc["retried"]) == ("ok", 1, 1)
-    assert f"floods/cyclones page 1: HTTP 400, retrying once in {config.GDACS_HTTP_RETRY_WAIT_S} s" in caplog.text
-    assert "floods/cyclones page 1: the retry answered HTTP 200" in caplog.text
+        rows, extras = gdacs.fetch_detailed(resume=first["resume"])           # the late retry: answers
+    assert fake_api["requested"] == [(FC, 1), (WF, 1), (FC, 1)]                # wildfires not asked again
+    assert sorted(a["id"] for a in extras["alerts"]) == ["GDACS-TC-1", "GDACS-WF-2"]
+    assert [r["id"] for r in rows] == ["GDACS-TC-1"]
+    assert (extras["floods_cyclones_ok"], extras["wildfires_ok"]) == (True, True)
+    fc, wf = extras["parts"]["floods_cyclones"], extras["parts"]["wildfires"]
+    assert (fc["status"], fc["features"], fc["attempt"]) == ("ok", 1, 2)       # which try answered
+    assert fc["first_try"]["status"] == "error" and fc["first_try"]["error"] == "HTTP 400"
+    assert [(e["attempt"], e["status"]) for e in fc["http_errors"]] == [(1, 400)]   # what the first try got
+    assert (wf["attempt"], "first_try" in wf) == (1, False)
+    assert "floods/cyclones failed on the first try, trying it once more" in caplog.text
+    assert fake_api["sleeps"] == []                                            # the pipeline waits, not the fetcher
 
 
-def test_floods_cyclones_fails_when_the_retry_fails_too(fake_api):
-    fake_api["pages"] = {FC: [[FakeResponse(503), FakeResponse(400)]]}
-    with pytest.raises(fetchers.PartialFetch, match="HTTP 400"):
+def test_a_late_retry_that_fails_again_records_both_tries(fake_api):
+    fake_api["pages"] = {FC: [[FakeResponse(400, text=POOL_BODY), FakeResponse(503, text="busy")]]}
+    with pytest.raises(fetchers.PartialFetch) as first:
         gdacs.fetch_detailed()
-    assert fake_api["requested"] == [(FC, 1), (FC, 1), (WF, 1)]   # one retry; wildfires still asked
+    with pytest.raises(fetchers.PartialFetch) as second:
+        gdacs.fetch_detailed(resume=first.value.extras["resume"])
+    fc = second.value.extras["parts"]["floods_cyclones"]
+    assert (fc["status"], fc["attempt"], fc["error"]) == ("error", 2, "HTTP 503")
+    assert fc["first_try"]["error"] == "HTTP 400"
+    assert [(e["attempt"], e["status"], e["body"]) for e in fc["http_errors"]] == [
+        (1, 400, POOL_BODY), (2, 503, "busy")]
+    assert second.value.extras["floods_cyclones_ok"] is False
 
 
-def test_floods_cyclones_retry_that_times_out_fails_on_the_http_error(fake_api, caplog):
-    # A GDACS timeout is soft (pipeline.SOFT_TIMEOUT_SOURCES, the edition stays ok); an HTTP error
-    # fails the edition. The retry can only help: if it times out, GDACS fails on the 500 as before.
-    fake_api["pages"] = {FC: [[FakeResponse(500), requests.exceptions.ReadTimeout("read timed out")]]}
-    with pytest.raises(fetchers.PartialFetch, match="HTTP 500") as raised:
-        gdacs.fetch_detailed()
-    assert not isinstance(raised.value.cause, requests.exceptions.Timeout)   # an error, not a soft timeout
-    assert _pages(fake_api, FC) == [1, 1]                  # no tries after the retry
-    assert "floods/cyclones page 1: the retry failed too — read timed out" in caplog.text
-
-
-def test_wildfires_retry_an_http_error_once(fake_api, caplog):
-    # Edition 116 (28 Nov 2026, 02:30 IST): the wildfire query got a 400 (GDACS's own
-    # database pool timing out), so fire items kept their last known alerts.
+def test_a_late_retry_after_a_wildfire_failure_fills_in_the_alerts(fake_api):
     fake_api["pages"] = {FC: [FakeResponse(200, [_india(1, "TC")])],
                          WF: [[FakeResponse(400), FakeResponse(200, [_india(2, "WF")])]]}
-    with caplog.at_level("INFO", logger="fetchers.gdacs"):
-        rows, extras = gdacs.fetch_detailed()
-    assert extras["wildfires_ok"] is True
-    assert sorted(a["id"] for a in extras["alerts"]) == ["GDACS-TC-1", "GDACS-WF-2"]
-    assert _pages(fake_api, WF) == [1, 1]
-    first, retry = [c for c in fake_api["calls"] if c["params"]["eventlist"] == WF]
-    assert retry["params"] == first["params"] and retry["timeout"] == first["timeout"]
-    assert retry["timeout_retries"] == 0 and "timeout_retries" not in first   # the retry is one request
-    assert fake_api["sleeps"] == [config.GDACS_HTTP_RETRY_WAIT_S]
-    wf, fc = extras["parts"]["wildfires"], extras["parts"]["floods_cyclones"]
-    assert (wf["status"], wf["features"], wf["retried"]) == ("ok", 1, 1)
-    assert fc["retried"] == 0
-    assert f"wildfires page 1: HTTP 400, retrying once in {config.GDACS_HTTP_RETRY_WAIT_S} s" in caplog.text
-    assert "wildfires page 1: the retry answered HTTP 200" in caplog.text
+    with pytest.raises(fetchers.PartialFetch) as first:
+        gdacs.fetch_detailed()
+    rows, extras = gdacs.fetch_detailed(resume=first.value.extras["resume"])
+    assert fake_api["requested"] == [(FC, 1), (WF, 1), (WF, 1)]
+    assert sorted(a["id"] for a in extras["alerts"]) == ["GDACS-TC-1", "GDACS-WF-2"] and extras["wildfires_ok"] is True
+    assert extras["parts"]["wildfires"]["attempt"] == 2 and extras["parts"]["floods_cyclones"]["attempt"] == 1
 
 
-def test_wildfires_fail_softly_when_the_retry_fails_too(fake_api):
-    fake_api["pages"] = {FC: [FakeResponse(200, [_india(1, "TC")])], WF: [[FakeResponse(503), FakeResponse(400)]]}
-    rows, extras = gdacs.fetch_detailed()                 # no raise: GDACS stays ok for the run
-    assert [a["id"] for a in extras["alerts"]] == ["GDACS-TC-1"] and extras["wildfires_ok"] is False
-    assert _pages(fake_api, WF) == [1, 1]
-    wf = extras["parts"]["wildfires"]
-    assert (wf["status"], wf["error"], wf["retried"]) == ("error", "HTTP 400", 1)
-
-
-def test_wildfire_retry_that_times_out_fails_on_the_http_error(fake_api, caplog):
-    fake_api["pages"] = {WF: [[FakeResponse(500), requests.exceptions.ReadTimeout("read timed out")]]}
-    rows, extras = gdacs.fetch_detailed()
-    assert _pages(fake_api, WF) == [1, 1]                  # no tries after the retry
-    wf = extras["parts"]["wildfires"]
-    assert (wf["status"], wf["error"], wf["retried"]) == ("error", "HTTP 500", 1)
-    assert "wildfires page 1: the retry failed too — read timed out" in caplog.text
-
-
-def test_wildfire_timeout_gets_no_retry_of_its_own(fake_api):
-    fake_api["pages"] = {WF: [requests.exceptions.ReadTimeout("read timed out")]}
-    rows, extras = gdacs.fetch_detailed()
-    assert _pages(fake_api, WF) == [1] and fake_api["sleeps"] == []
-    wf = extras["parts"]["wildfires"]
-    assert (wf["status"], wf["retried"]) == ("timeout", 0)
-
-
-def test_each_query_retries_once_on_its_own(fake_api):
-    # One retry per query, not per run: floods/cyclones' retry doesn't use up the wildfires'.
-    fake_api["pages"] = {FC: [[FakeResponse(400), FakeResponse(200, [_india(1, "FL")])]],
-                         WF: [[FakeResponse(400), FakeResponse(200, [_india(2, "WF")])]]}
-    rows, extras = gdacs.fetch_detailed()
-    assert (_pages(fake_api, FC), _pages(fake_api, WF)) == ([1, 1], [1, 1])
-    assert fake_api["sleeps"] == [config.GDACS_HTTP_RETRY_WAIT_S] * 2
-    assert {n: p["retried"] for n, p in extras["parts"].items()} == {"floods_cyclones": 1, "wildfires": 1}
+def test_the_late_retry_does_not_ask_for_a_storms_track_again(fake_api):
+    _serve_track(fake_api)
+    fake_api["pages"] = {FC: [FakeResponse(200, [_india(1, "TC")])], WF: [[FakeResponse(400), FakeResponse(200, [])]]}
+    with pytest.raises(fetchers.PartialFetch) as first:
+        gdacs.fetch_detailed()
+    assert len(fake_api["storms"]) == 2                        # the record, then the timeline
+    _, extras = gdacs.fetch_detailed(resume=first.value.extras["resume"])
+    assert len(fake_api["storms"]) == 2
+    (alert,) = extras["alerts"]
+    assert len(alert["track"]) == 2 and extras["parts"]["tracks"]["status"] == "ok"
 
 
 def _india(i, kind):
@@ -375,16 +387,18 @@ def _india(i, kind):
 
 
 def test_wildfire_failure_keeps_flood_and_cyclone_alerts(fake_api):
-    # Page 6 of the old single query answered 400 (No. 10, the 28 Oct dry run). Page 2
-    # here answers 400 to its request and to the retry; page 1's fires aren't used.
+    # Page 6 of the old single query answered 400 (No. 10, the 28 Oct dry run). Page 2 here
+    # answers 400; page 1's fires aren't used.
     fake_api["pages"] = {FC: [FakeResponse(200, [_india(1, "TC")])],
                          WF: [_full_page(1, eventtype="WF"), FakeResponse(400)]}
-    rows, extras = gdacs.fetch_detailed()
+    with pytest.raises(fetchers.PartialFetch) as raised:
+        gdacs.fetch_detailed()
+    extras = raised.value.extras
     assert [a["id"] for a in extras["alerts"]] == ["GDACS-TC-1"] and extras["wildfires_ok"] is False
-    assert [r["id"] for r in rows] == ["GDACS-TC-1"]
-    assert _pages(fake_api, WF) == [1, 2, 2]
+    assert [r["id"] for r in raised.value.rows] == ["GDACS-TC-1"]
+    assert _pages(fake_api, WF) == [1, 2]
     wf = extras["parts"]["wildfires"]
-    assert (wf["status"], wf["error"], wf["retried"]) == ("error", "HTTP 400", 1)
+    assert (wf["status"], wf["error"], wf["attempt"]) == ("error", "HTTP 400", 1)
 
 
 def test_page_guard_stops_runaway_paging(fake_api, monkeypatch):
@@ -507,24 +521,26 @@ def _request_url_for(eventlist, page=1):
 
 
 def test_a_failed_query_records_the_url_status_and_start_of_the_body(fake_api):
-    fake_api["pages"] = {FC: [[FakeResponse(400, text=POOL_BODY), FakeResponse(400, text=POOL_BODY)]], WF: [FakeResponse(200, [])]}
+    fake_api["pages"] = {FC: [FakeResponse(400, text=POOL_BODY)], WF: [FakeResponse(200, [])]}
     with pytest.raises(fetchers.PartialFetch) as raised:
         gdacs.fetch_detailed()
     fc = raised.value.extras["parts"]["floods_cyclones"]
     assert fc["url"] == _request_url_for(FC)
     assert [(e["page"], e["attempt"], e["status"], e["url"], e["body"]) for e in fc["http_errors"]] == [
-        (1, 1, 400, _request_url_for(FC), POOL_BODY), (1, 2, 400, _request_url_for(FC), POOL_BODY)]
+        (1, 1, 400, _request_url_for(FC), POOL_BODY)]
     assert all(isinstance(e["took_s"], float) for e in fc["http_errors"])
     assert "http_errors" not in raised.value.extras["parts"]["wildfires"]
 
 
-def test_an_error_the_retry_got_past_is_recorded_too(fake_api):
+def test_an_error_the_late_retry_got_past_is_recorded_too(fake_api):
     # 13 Dec 2026 (edition 162): 400, then 200 for the same request a minute later. The query is ok,
     # and this is the record that says what the 400 was.
     fake_api["pages"] = {FC: [[FakeResponse(400, text=POOL_BODY), FakeResponse(200, [_india(1, "FL")])]]}
-    _, extras = gdacs.fetch_detailed()
+    with pytest.raises(fetchers.PartialFetch) as first:
+        gdacs.fetch_detailed()
+    _, extras = gdacs.fetch_detailed(resume=first.value.extras["resume"])
     fc = extras["parts"]["floods_cyclones"]
-    assert (fc["status"], fc["retried"]) == ("ok", 1) and "error" not in fc and "url" not in fc
+    assert (fc["status"], fc["attempt"]) == ("ok", 2) and "error" not in fc and "url" not in fc
     assert [(e["attempt"], e["status"], e["body"]) for e in fc["http_errors"]] == [(1, 400, POOL_BODY)]
 
 
@@ -532,23 +548,24 @@ def test_a_clean_query_has_no_error_record(fake_api):
     fake_api["pages"] = [FakeResponse(200, [_india(1, "FL")])]
     _, extras = gdacs.fetch_detailed()
     for part in (extras["parts"]["floods_cyclones"], extras["parts"]["wildfires"]):
-        assert "http_errors" not in part and "url" not in part
+        assert "http_errors" not in part and "url" not in part and "first_try" not in part and part["attempt"] == 1
+    assert (extras["floods_cyclones_ok"], extras["wildfires_ok"]) == (True, True)
 
 
 def test_only_the_first_500_characters_of_the_body_are_kept(fake_api):
-    fake_api["pages"] = {FC: [[FakeResponse(500, text="x" * 900), FakeResponse(500, text="y" * 900)]]}
+    fake_api["pages"] = {FC: [FakeResponse(500, text="x" * 900)]}
     with pytest.raises(fetchers.PartialFetch) as raised:
         gdacs.fetch_detailed()
     bodies = [e["body"] for e in raised.value.extras["parts"]["floods_cyclones"]["http_errors"]]
-    assert bodies == ["x" * 500, "y" * 500]
+    assert bodies == ["x" * 500]
 
 
 def test_the_page_of_a_later_failure_is_recorded(fake_api):
-    fake_api["pages"] = {FC: [_full_page(1, coords=IN_INDIA), [FakeResponse(503), FakeResponse(503, text="busy")]]}
+    fake_api["pages"] = {FC: [_full_page(1, coords=IN_INDIA), FakeResponse(503, text="busy")]}
     with pytest.raises(fetchers.PartialFetch) as raised:
         gdacs.fetch_detailed()
     errors = raised.value.extras["parts"]["floods_cyclones"]["http_errors"]
-    assert [(e["page"], e["attempt"], e["status"]) for e in errors] == [(2, 1, 503), (2, 2, 503)]
+    assert [(e["page"], e["attempt"], e["status"]) for e in errors] == [(2, 1, 503)]
     assert errors[0]["url"].endswith("pageNumber=2") and raised.value.extras["parts"]["floods_cyclones"]["url"].endswith("pageNumber=2")
 
 
@@ -577,7 +594,7 @@ def test_a_real_requests_response_gives_its_url_and_body(fake_api, monkeypatch):
         r = requests.Response()
         r.status_code, r._content, r.url = status, body.encode(), _request_url_for(FC)
         return r
-    fake_api["pages"] = {FC: [[real(400, POOL_BODY), real(400, POOL_BODY)]]}
+    fake_api["pages"] = {FC: [real(400, POOL_BODY)]}
     with pytest.raises(fetchers.PartialFetch) as raised:
         gdacs.fetch_detailed()
     first = raised.value.extras["parts"]["floods_cyclones"]["http_errors"][0]
@@ -585,6 +602,7 @@ def test_a_real_requests_response_gives_its_url_and_body(fake_api, monkeypatch):
 
 
 def test_the_error_body_is_logged_too(fake_api, caplog):
-    fake_api["pages"] = {FC: [[FakeResponse(400, text=POOL_BODY), FakeResponse(200, [])]]}
-    gdacs.fetch_detailed()
+    fake_api["pages"] = {FC: [FakeResponse(400, text=POOL_BODY)]}
+    with pytest.raises(fetchers.PartialFetch):
+        gdacs.fetch_detailed()
     assert "floods/cyclones page 1: HTTP 400 after" in caplog.text and "database pool timed out" in caplog.text

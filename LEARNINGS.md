@@ -584,3 +584,33 @@ works on both.
 site is DNS only. Render issues and renews the certificate itself and has to see the
 requests to do it; with Cloudflare's proxy on (orange cloud), it can't. This is the
 opposite of the Vercel setup behind Cloudflare Access, where the record must be proxied.
+
+---
+
+## When the Other Side's Error Is Its Own, Retrying Harder Is the Wrong Fix
+
+GDACS answered HTTP 400 on some requests, and each one failed an edition. The first
+reading was that something in the request was wrong, so the fetcher got a retry after 10 s,
+then 60 s, on top of the shared HTTP layer's own retries. The retries stacked (a run could
+spend ~10 min on a GDACS that was down) and about half still met the same 400. What
+settled it was keeping the answer: the response body, the url and the time of every 4xx/5xx
+(from edition 176). Every captured body was GDACS's own `Timeout expired. The timeout period
+elapsed prior to obtaining a connection from the pool`, its database pool running out. The
+request has one shape, the failures and successes differ only in the date, and 5 of the 12
+first-attempt 400s answered 200 a minute later. A request GDACS really rejects looks
+different: a validation body naming the field, within a few seconds. Nothing we send causes
+it, so nothing we send can fix it.
+
+Three things follow. **A transient fault outside your control shouldn't fail what doesn't
+depend on it:** a flood or cyclone item is only as old as its last good fetch, so it stays
+open and says so, and the edition stays ok; only a failed source the desk can't be written
+without fails it. **A missing answer is not an answer:** "no advisory for 24 h" and "GDACS
+didn't answer for 24 h" look the same in the data and mean opposite things, so the close
+and level-drop rules wait while the source is stale. **One layer retries, and later:** a
+second try a few minutes on, after the other work, meets a recovered pool more often than a
+second try seconds later; stacked layers just make a bad run long. Alert on how long the
+source has been stale (24 h), not on how often it failed in a row, which counts runs and
+says nothing about whether anything was lost.
+
+Keep the evidence in the record before deciding: the `http_errors` field was a few lines of
+code and turned a guess into a decision.

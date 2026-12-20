@@ -505,6 +505,23 @@ def test_failed_wildfire_query_keeps_the_last_known_alerts():
 
 
 @pytest.mark.parametrize("gdacs_status", ["error", "timeout"])
+def test_a_stale_wildfire_query_holds_a_level_3_lift_for_as_long_as_it_stays_stale(gdacs_status):
+    # Since 21 Dec 2026 a failed wildfire query makes GDACS stale (status error or timeout) without failing the
+    # edition. Four editions on, a day, the Orange alert's lift is still there; only an answer without it ends it.
+    db = FakeSupabase()
+    _run(db, _events(3), run_id=5, alerts=[_wildfire(1)])
+    for n in range(1, 5):
+        _run(db, _events(3), run_id=5 + n, now=NOW + timedelta(hours=6 * n), gdacs_status=gdacs_status,
+             wildfires_ok=False)
+        item = _item(db)
+        assert (item["status"], item["severity_level"], item["figures"]["gdacs_checked"]) == ("open", 3, False)
+        assert item["figures"]["gdacs_wildfire"][0]["id"] == "GDACS-WF-1"
+    _run(db, _events(3), run_id=10, now=NOW + timedelta(hours=30), wildfires_ok=True)
+    item = _item(db)
+    assert item["severity_level"] == 1 and item["figures"]["gdacs_wildfire"] == []
+
+
+@pytest.mark.parametrize("gdacs_status", ["error", "timeout"])
 def test_wildfire_alerts_count_when_only_the_floods_cyclones_query_failed(gdacs_status):
     # Since 29 Nov 2026 the wildfire query runs even when floods/cyclones fails
     # (gdacs.fetch_detailed): its alerts are used, so a new alert lifts the state and a

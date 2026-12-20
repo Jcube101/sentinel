@@ -447,6 +447,54 @@ def test_run_desk_closes_a_cyclone_whose_advisories_stopped_and_reopens_on_a_new
     assert db.rows("desk_items")[0]["severity_reason"] == "GDACS Orange alert, 90 km/h winds (peaked at 222 km/h)"
 
 
+def _stale_gdacs(alerts=(), *, floods_cyclones_ok=False, status="error"):
+    """The results as pipeline hands them over when a GDACS query failed (fetchers.PartialFetch): the
+    run's fetch is not ok, and the flag says whether the floods/cyclones query still answered."""
+    return {"USGS": FetchResult("USGS", [], True, "ok", None, 0.1, {}),
+            "GDACS": FetchResult("GDACS", [], True, status, "400 Client Error", 0.1,
+                                 {"alerts": list(alerts), "floods_cyclones_ok": floods_cyclones_ok,
+                                  "wildfires_ok": floods_cyclones_ok})}
+
+
+def test_a_stale_gdacs_closes_no_cyclone_and_drops_no_level_however_old_its_last_advisory():
+    # Missing data is not "advisories stopped": the 24 h clock reads an advisory GDACS gave, and a stale
+    # GDACS gave none. The item waits, last-known, and is judged on the rules as written when GDACS answers.
+    db = FakeSupabase()
+    item = "cyclone:GDACS-TC-1001345"
+    desk.run_desk(db, 1, _results(alerts=[_arnab()]), ARNAB_LAST + timedelta(hours=3), cfg=CFG)
+    for run, hours in ((2, 48), (3, 54), (4, 60)):         # long past the 24 h
+        s = desk.run_desk(db, run, _stale_gdacs(), ARNAB_LAST + timedelta(hours=hours), cfg=CFG)
+        assert s["changes"] == {} and s["open"] == 1 and s["last_known"] == 1 and s["max_level"] == 3
+    (row,) = db.rows("desk_items")
+    assert (row["status"], row["severity_level"], row["last_known"]) == ("open", 3, True)
+    assert [(x["run_id"], x["last_known"], x["change"]) for x in db.rows("desk_item_snapshots") if x["run_id"] > 1] == [
+        (2, True, None), (3, True, None), (4, True, None)]
+
+    s = desk.run_desk(db, 5, _results(alerts=[_arnab()]), ARNAB_LAST + timedelta(hours=66), cfg=CFG)
+    assert s["changes"] == {item: "closed"} and db.rows("desk_items")[0]["last_known"] is False   # GDACS back: as written
+
+
+def test_a_stale_gdacs_keeps_a_flood_open_at_its_level():
+    db = FakeSupabase()
+    flood = _alert(eid=2001, kind="FL", level="Orange", score=2.0, episode=3)
+    desk.run_desk(db, 1, _results(alerts=[flood]), NOW, cfg=CFG)
+    s = desk.run_desk(db, 2, _stale_gdacs(), NOW + timedelta(hours=30), cfg=CFG)
+    assert s["changes"] == {} and s["watch"] == []         # nothing to assess a new level on
+    (row,) = db.rows("desk_items")
+    assert (row["status"], row["severity_level"], row["last_known"]) == ("open", 3, True)
+
+
+def test_a_stale_wildfire_query_alone_leaves_floods_and_cyclones_judged_on_what_answered():
+    # GDACS is stale when either query fails, but floods/cyclones that answered are fresh data: a cyclone whose
+    # advisories stopped closes on it, and the desk doesn't freeze on GDACS's status alone.
+    db = FakeSupabase()
+    item = "cyclone:GDACS-TC-1001345"
+    desk.run_desk(db, 1, _results(alerts=[_arnab()]), ARNAB_LAST + timedelta(hours=3), cfg=CFG)
+    s = desk.run_desk(db, 2, _stale_gdacs([_arnab()], floods_cyclones_ok=True), ARNAB_LAST + timedelta(hours=48), cfg=CFG)
+    assert s["changes"] == {item: "closed"}
+    assert s["sources_good"]["cyclone"] is True
+
+
 def test_dry_run_reads_but_never_writes_and_tolerates_missing_tables():
     db = FakeSupabase(missing={"desk_items", "desk_item_snapshots"})
     summary = desk.run_desk(db, None, _results([_quake()]), NOW, write=False, cfg=CFG,

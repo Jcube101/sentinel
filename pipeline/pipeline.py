@@ -15,7 +15,10 @@ import archive
 import notify
 import runs
 import severity_config
-from config import LONG_RETENTION_DAYS, SHORT_RETENTION_DAYS, SUPABASE_SERVICE_KEY, SUPABASE_URL
+from config import (
+    GDACS_LATE_RETRY_MIN_GAP_S, GDACS_STALE_ALERT_AFTER_H, LONG_RETENTION_DAYS, SHORT_RETENTION_DAYS,
+    SUPABASE_SERVICE_KEY, SUPABASE_URL,
+)
 from fetchers import PartialFetch, firms, gdacs, openaq, usgs
 
 # journald on this host evicts entries after a few hours (unrelated services
@@ -86,13 +89,6 @@ def _dedup(rows: list) -> list:
     return list(seen.values())
 
 
-# Sources whose timeouts (after the fetcher's own retries) are logged as a
-# warning instead of failing the run. GDACS is event-driven, already exempt
-# from staleness alerts, and its API has had multi-hour outages where it
-# hangs rather than erroring. HTTP/parse errors still fail the edition (alerting
-# from the second in a row, ALERT_ON_SECOND_FAILURE).
-SOFT_TIMEOUT_SOURCES = {"GDACS"}
-
 # Sources whose timeout fails the run only when the previous run's fetch of
 # the same source timed out too (its sources row's last_status, written by
 # that run). One FIRMS timeout (edition 19) left every other stage working,
@@ -100,15 +96,13 @@ SOFT_TIMEOUT_SOURCES = {"GDACS"}
 # the 2-day FIRMS staleness alert. HTTP/parse errors still fail at once.
 FAIL_ON_SECOND_TIMEOUT = {"FIRMS"}
 
-# Sources whose failed fetch (after the fetcher's own retries) still fails the edition,
-# with their items kept last-known, but alerts only when the previous run's fetch of the
-# same source failed too (its sources row's last_status is "error", written by that run),
-# as FIRMS's timeouts do. GDACS's floods and cyclones query answered HTTP 400 after its
-# retry in editions 114 (27 Nov 2026) and 119 (29 Nov), GDACS's own database pool timing
-# out, and the next edition read it each time. A GDACS timeout isn't a failure (it's
-# soft), so a failure after one is a first failure. A failed events write after a good
-# fetch also records "error", so a GDACS failure the run after that alerts at once.
-ALERT_ON_SECOND_FAILURE = {"GDACS"}
+# GDACS (runs.STALE_ON_FAILURE) never fails an edition: when a query fails (an HTTP error or a
+# timeout) even after the late retry (_retry_failed_gdacs), GDACS is "stale" for the run, its
+# flood and cyclone items stay last-known, and the run alerts only once GDACS has been stale for
+# GDACS_STALE_ALERT_AFTER_H hours (_gdacs_staleness). GDACS's 400s are its own database pool
+# timing out (every 400 body captured since 18 Dec 2026), so they are an outage of the source, not
+# of the desk, and nothing we send causes them. GDACS failed editions 114, 119, 176, 182, 183 and 184
+# under the old rule (a failed edition, alerting from the second in a row).
 
 # EONET (NASA's natural-event tracker) was read until edition 85 (17 Nov 2026): it fed
 # no desk item and carried the same storms and fires as GDACS. Its rows stay in `events`
@@ -125,46 +119,48 @@ FETCHERS = (
 EVENT_SOURCES = ("GDACS", "USGS")
 
 # What fails an edition (pipeline_runs.status, since 17 Nov 2026): only what the desk
-# depends on. A failed fetch of one of these sources (for GDACS, its floods and cyclones
-# query), OpenAQ's when the air item fell back to it from data.gov.in, a severity stage,
+# depends on. A failed fetch of one of these sources (GDACS isn't one since 21 Dec 2026: it
+# goes stale, see above), OpenAQ's when the air item fell back to it from data.gov.in, a severity stage,
 # or the edition's own record (run row, severity_config, sources). Anything else (the
 # events / aqi_readings writes, the local archive, OpenAQ while data.gov.in set the air
 # item) leaves the edition ok, but the run still exits 1, so it alerts as before.
-DESK_SOURCES = ("FIRMS", "GDACS", "USGS")
+DESK_SOURCES = ("FIRMS", "USGS")
 
 
-def _run_fetcher(name: str, module) -> runs.FetchResult:
+def _run_fetcher(name: str, module, **kwargs) -> runs.FetchResult:
     """Call module.fetch() and classify the outcome. Never raises.
 
     result.ok is False when the source should fail the run; result.status
     (ok | empty | timeout | error) feeds the per-source freshness record.
     A PartialFetch is classified on its cause, and keeps the rows and extras it
-    carries (GDACS: the wildfire query's alerts and both queries' parts).
+    carries (GDACS: what the other query answered, and both queries' parts).
+    kwargs go to fetch_detailed() (GDACS: resume, the late retry).
     """
     t0 = time.monotonic()
     rows, extras, error = [], {}, None
     try:
         # fetch_detailed() = (rows, side data for later stages), when a fetcher has it
         fetch_detailed = getattr(module, "fetch_detailed", None)
-        rows, extras = fetch_detailed() if fetch_detailed else (module.fetch(), {})
+        rows, extras = fetch_detailed(**kwargs) if fetch_detailed else (module.fetch(), {})
         logger.info("%s: fetched %d rows", name, len(rows))
     except PartialFetch as exc:
         rows, extras, error = exc.rows, exc.extras, exc.cause
     except Exception as exc:
         error = exc
     timed_out = isinstance(error, requests.exceptions.Timeout)
-    if timed_out and name in SOFT_TIMEOUT_SOURCES:
-        logger.warning("%s: timed out, skipping this run (not a failure) — %s", name, error)
+    if error is not None and name in runs.STALE_ON_FAILURE:
+        logger.warning("%s: failed, its items stay last-known (stale) — %s", name, error)
     elif timed_out and name in FAIL_ON_SECOND_TIMEOUT:
         logger.warning("%s: timed out — %s", name, error)  # _tolerate_first_timeouts() decides
     elif error is not None:
         logger.error("%s: fetcher raised an exception — %s", name, error)
-    ok, status = runs.classify(name, rows, error, timed_out, name in SOFT_TIMEOUT_SOURCES)
+    ok, status = runs.classify(name, rows, error, timed_out, name in runs.STALE_ON_FAILURE)
     return runs.FetchResult(
         name=name, rows=rows, ok=ok, status=status,
         error=str(error) if error is not None else None,
         duration_s=time.monotonic() - t0,
         extras=extras,
+        ended_at=time.monotonic(),
     )
 
 
@@ -196,33 +192,87 @@ def _tolerate_first_timeouts(supabase, results: dict[str, runs.FetchResult]) -> 
                            "a timeout next run will", name, previous or "no status yet")
 
 
-def _first_failures(supabase, results: dict[str, runs.FetchResult]) -> set[str]:
-    """The ALERT_ON_SECOND_FAILURE sources whose fetch failed in this run but not in the
-    previous one: they still fail the edition, but don't alert. Read before this run
-    records its own status. If the previous status can't be read, the failure alerts."""
-    first = set()
-    for name in sorted(ALERT_ON_SECOND_FAILURE):
-        result = results.get(name)
-        if result is None or result.ok:
-            continue
-        sid = runs.SOURCE_IDS[name]
-        try:
-            rows = (supabase.table(runs.SOURCES_TABLE).select("id,last_status")
-                    .eq("id", sid).execute().data)
-        except Exception as exc:
-            logger.error("%s: failed, and the previous run's status could not be read (%s): alerting", name, exc)
-            continue
-        if not rows:
-            logger.error("%s: failed, and there is no sources row to compare with: alerting", name)
-            continue
-        previous = rows[0].get("last_status")
-        if previous == "error":
-            logger.error("%s: failed in the previous run too: alerting", name)
-        else:
-            first.add(name)
-            logger.warning("%s: failed, but not in the previous run (%s): the edition fails without an alert; "
-                           "a failure next run alerts", name, previous or "no status yet")
-    return first
+def _failed_queries(result: runs.FetchResult | None) -> list[str]:
+    """The GDACS queries that failed in this result, named as the log names them ("floods/cyclones",
+    "wildfires"); ["fetch"] when it failed without saying which (no parts)."""
+    if result is None or result.status not in ("timeout", "error"):
+        return []
+    parts = (result.extras or {}).get("parts") or {}
+    failed = [name.replace("_", "/") for name, part in parts.items() if part.get("status") in ("timeout", "error")]
+    return failed or ["fetch"]
+
+
+def _retry_failed_gdacs(results: dict[str, runs.FetchResult]) -> None:
+    """Try a failed GDACS query once more, now that the other fetchers are done and before anything
+    reads GDACS, so an answer reaches this edition's desk. It waits until
+    GDACS_LATE_RETRY_MIN_GAP_S seconds after the failed try (they take ~2 min). The first try and this
+    one are GDACS's only two: its requests have no retries of their own (fetchers/gdacs.py). Only
+    the queries that failed run again (extras["resume"]); the result replaces the first, with the
+    first try kept in parts.<query>.first_try."""
+    first = results.get("GDACS")
+    state = (first.extras or {}).get("resume") if first is not None else None
+    failed = _failed_queries(first)
+    if state is None or not failed:
+        return
+    waited = time.monotonic() - first.ended_at if first.ended_at is not None else GDACS_LATE_RETRY_MIN_GAP_S
+    if waited < GDACS_LATE_RETRY_MIN_GAP_S:
+        logger.info("GDACS: %s failed on the first try; the retry waits %.0f s more (it comes %d s after it)",
+                    ", ".join(failed), GDACS_LATE_RETRY_MIN_GAP_S - waited, GDACS_LATE_RETRY_MIN_GAP_S)
+        time.sleep(GDACS_LATE_RETRY_MIN_GAP_S - waited)
+    second = _run_fetcher("GDACS", dict(FETCHERS)["GDACS"], resume=state)
+    second.duration_s += first.duration_s
+    results["GDACS"] = second
+    still = _failed_queries(second)
+    logger.info("GDACS: late retry of %s: %s", ", ".join(failed),
+                f"still failing: {', '.join(still)}" if still else "answered")
+
+
+def _gdacs_staleness(supabase, result: runs.FetchResult | None, now: datetime) -> dict | None:
+    """Whether GDACS is stale in this run (a query failed, even after the late retry) and whether
+    that alerts. None when GDACS answered or isn't in the run.
+
+    A stale GDACS alerts once, when it has gone GDACS_STALE_ALERT_AFTER_H hours from its last good
+    fetch (its sources row's last_success_at, which a stale run doesn't move): the first stale run at
+    or past that age, if the previous run was not stale already past it. It alerts again only
+    after GDACS has answered and then failed for that long once more. Read before this run records
+    its own status. If the row can't be read, GDACS alerts: a silent outage is the worse mistake.
+
+    Returns {"alert": bool, "note": str, "queries": [...]}; note says it in the alert line and the
+    alert log's suppressed line.
+    """
+    queries = _failed_queries(result)
+    if not queries:
+        return None
+    named = ", ".join(queries)
+    threshold = timedelta(hours=GDACS_STALE_ALERT_AFTER_H)
+    try:
+        rows = (supabase.table(runs.SOURCES_TABLE).select("id,last_status,last_attempt_at,last_success_at")
+                .eq("id", runs.SOURCE_IDS["GDACS"]).execute().data)
+        row = rows[0] if rows else None
+    except Exception as exc:
+        logger.error("GDACS: stale (%s), and its previous status could not be read (%s): alerting", named, exc)
+        return {"alert": True, "queries": queries, "note": f"GDACS stale ({named}); its previous status could not be read"}
+    if row is None:
+        logger.error("GDACS: stale (%s), and there is no sources row to compare with: alerting", named)
+        return {"alert": True, "queries": queries, "note": f"GDACS stale ({named}); no sources row"}
+    last_ok = runs._to_datetime(row.get("last_success_at"))
+    last_try = runs._to_datetime(row.get("last_attempt_at"))
+    age = now - last_ok if last_ok else None                       # None: never answered
+    over = age is None or age >= threshold
+    # Was the previous run already past the threshold? (A never-answered GDACS that was already stale was.)
+    was_over = row.get("last_status") == "stale" and (
+        last_ok is None or last_try is None or last_try - last_ok >= threshold)
+    hours = f"{age.total_seconds() / 3600:.0f} h" if age is not None else "an unknown time"
+    if over and not was_over:
+        note = f"GDACS stale for {hours} ({named})"
+        logger.error("%s: alerting, the first run at or past %d h", note, GDACS_STALE_ALERT_AFTER_H)
+        return {"alert": True, "queries": queries, "note": note}
+    if over:
+        note = f"GDACS still stale, {hours} ({named}); alerted when it passed {GDACS_STALE_ALERT_AFTER_H} h"
+    else:
+        note = f"GDACS stale for {hours} ({named}); alerts at {GDACS_STALE_ALERT_AFTER_H} h"
+    logger.warning("%s", note)
+    return {"alert": False, "queries": queries, "note": note}
 
 
 def _upsert(supabase, table: str, rows: list, conflict_key: str) -> int:
@@ -443,7 +493,10 @@ def run(dry_run: bool = False):
     # --- Run fetchers ---
     results = {name: _run_fetcher(name, module) for name, module in FETCHERS}
     _tolerate_first_timeouts(supabase, results)
-    first_failures = _first_failures(supabase, results)
+    # A GDACS query that failed gets one more try now, before anything reads GDACS; if it still
+    # failed, GDACS is stale for this run (its status is decided before this run records its own).
+    _retry_failed_gdacs(results)
+    gdacs_stale = _gdacs_staleness(supabase, results.get("GDACS"), datetime.now(tz=timezone.utc))
     failed_sources = [name for name, result in results.items() if not result.ok]
     # For the staleness alerts' "last fetch" line: whether data came back, even when a
     # timeout didn't fail the run.
@@ -694,24 +747,30 @@ def run(dry_run: bool = False):
             logger.error("runs: could not close run record %d — %s", run_id, exc)
             runs_ok = False
 
-    # Whether to alert (exit 1): any failure, except an ALERT_ON_SECOND_FAILURE source's
-    # first one in a row when nothing else failed. That edition is still failed above.
-    quiet = [n for n in desk_failed if n in first_failures]
-    alert = bool(alert_only) or not runs_ok or len(quiet) < len(desk_failed)
+    # Whether to alert (exit 1): any failure. A stale GDACS alerts once it has been stale for
+    # GDACS_STALE_ALERT_AFTER_H hours (_gdacs_staleness), through the same path as any failure
+    # that leaves the edition ok; before that, and for the rest of one outage, it is only logged.
+    if gdacs_stale and gdacs_stale["alert"]:
+        alert_only.append(gdacs_stale["note"])
+    alert = bool(alert_only) or bool(desk_failed) or not runs_ok
 
     # The last log line, so the failure alert's log tail says what failed.
     edition = f"edition {run_id}" if run_id is not None else "dry run" if dry_run else "run (no edition record)"
+    also = f"; also {', '.join(alert_only)}" if alert_only else ""
     if edition_failed:
         what = (f"desk sources failed: {', '.join(desk_failed)}" if desk_failed
                 else "a severity stage or the run record failed, see above")
-        also = f"; also {', '.join(alert_only)}" if alert_only else ""
-        no_alert = "" if alert else f"; no alert: {', '.join(quiet)} did not fail in the previous run"
-        logger.error("run: %s failed (%s)%s%s", edition, what, also, no_alert)
-        if not alert and not dry_run:   # the OnFailure alert never runs for this one: say so in the alert log
-            alert_log.record(outcome="suppressed", reason=f"{edition} failed ({what}){also}{no_alert}",
-                             edition=run_id)
-    elif alert_only:
-        logger.error("run: %s ok (the desk is complete); alerting for: %s", edition, ", ".join(alert_only))
+        logger.error("run: %s failed (%s)%s", edition, what, also)
+    elif alert_only or gdacs_stale:
+        what = (f"GDACS stale ({', '.join(gdacs_stale['queries'])} failed), its items last-known" if gdacs_stale
+                else "the desk is complete")
+        if alert_only:
+            logger.error("run: %s ok (%s); alerting for: %s", edition, what, ", ".join(alert_only))
+        else:
+            logger.warning("run: %s ok (%s); no alert: %s", edition, what, gdacs_stale["note"])
+    # A decision not to alert is in the alert log too (the OnFailure alert, which writes the others, never runs).
+    if gdacs_stale and not gdacs_stale["alert"] and not dry_run:
+        alert_log.record(outcome="suppressed", reason=f"{edition} ok; {gdacs_stale['note']}", edition=run_id)
 
     return 1 if alert else 0
 

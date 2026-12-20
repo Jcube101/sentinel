@@ -3,7 +3,7 @@ class PartialFetch(Exception):
 
     fetch_detailed() raises it with what it did get (rows, extras), so the stages can use
     that part and the run record shows each request's outcome: gdacs.fetch_detailed()
-    when its floods and cyclones query failed, the wildfire query having run anyway.
+    when one of its two queries failed, the other having run anyway.
     pipeline._run_fetcher classifies the source on cause, the failure itself (a timeout
     stays a timeout). str() is the cause's.
     """

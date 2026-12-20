@@ -8,7 +8,9 @@ data.gov.in for the air item. It runs on the Raspberry Pi (jobpi) from a systemd
 09:00, 15:00 and 21:00 UTC (14:30, 20:30 and 02:30 IST). Each run is an edition: a
 `pipeline_runs` row whose id is the edition number.
 
-## Status (30 Oct 2026)
+## Status (30 Oct 2026; GDACS rules 21 Dec 2026)
+Since 21 Dec 2026 a GDACS failure no longer fails an edition: GDACS goes stale, its items stay
+last-known, and it alerts once it has been stale for 24 h (*Alerts*, *Data Sources*).
 Severity pipeline complete (build steps 0-7, 21 Oct) and migrations 001-010 applied. Since
 then: the fixes after the editions 11-24 health review (28 Oct), complete fire days and the
 GDACS split (29 Oct), P1-P7 for the Situation Report (29 Oct), Part C (FIRMS out of
@@ -25,7 +27,8 @@ stored). Edition 25, before the GDACS split, took 662 s, 499 s of it GDACS.
 failed (so it alerts) while the others still run.
 1. `runs.start_run()`: the `pipeline_runs` row (edition); skipped by `--dry-run`
 2. Fetchers: FIRMS, GDACS, USGS, OpenAQ (`FETCHERS`), then the FIRMS timeout rule
-   (`_tolerate_first_timeouts`) and the GDACS alert rule (`_first_failures`), see *Key Rules*
+   (`_tolerate_first_timeouts`), the late retry of a failed GDACS query (`_retry_failed_gdacs`,
+   before anything reads GDACS) and the GDACS stale rule (`_gdacs_staleness`), see *Key Rules*
 3. Upserts to `events` (GDACS, USGS) and `aqi_readings`; `runs.record_sources()`
    writes freshness on `sources` (FIRMS included)
 4. `fire.py`: fire events
@@ -40,19 +43,30 @@ failed (so it alerts) while the others still run.
 
 ## Alerts
 - **Failed edition** (`pipeline_runs.status`, since 17 Nov 2026): only when something the
-  desk depends on failed: a fetch of FIRMS, GDACS (its floods and cyclones query) or USGS
-  (`DESK_SOURCES`), OpenAQ's when the air item fell back to it from data.gov.in, a severity
+  desk depends on failed: a fetch of FIRMS or USGS (`DESK_SOURCES`; GDACS left it on
+  21 Dec 2026), OpenAQ's when the air item fell back to it from data.gov.in, a severity
   stage, or the edition's own record (run row, `severity_config`, sources). Anything else
   (the `events` / `aqi_readings` writes, the local archive, OpenAQ while data.gov.in set the
   air item) leaves the edition ok and still alerts. The run's last log line says which:
   `run: edition N failed (...)` or `run: edition N ok (the desk is complete); alerting for: ...`.
-- **GDACS alerts from its second failure in a row** (since 29 Nov 2026): a failed GDACS
-  fetch still fails the edition and leaves flood and cyclone items last-known, but it
-  alerts only if GDACS's `sources.last_status` from the previous run is `error` too
-  (`ALERT_ON_SECOND_FAILURE`, *Key Rules*). With nothing else failed, the run exits 0 and
-  its last line ends `; no alert: GDACS did not fail in the previous run`.
+- **GDACS is stale, not failed** (since 21 Dec 2026): when either GDACS query (floods and
+  cyclones, wildfires) still fails after its late retry, GDACS is stale for the run. The
+  edition stays ok: flood and cyclone items stay last-known (nothing closes, no level drops,
+  a cyclone's 24 h advisory clock isn't read), fire items keep their last known wildfire
+  alerts (so a Level 3 lift holds), and `sources.last_status` says `stale` (migration 010)
+  while the run record keeps the outcome (`error` or `timeout`), which the site words as
+  "didn't answer". It alerts once GDACS has been stale for 24 h
+  (`config.GDACS_STALE_ALERT_AFTER_H`), counted from its last good fetch (`last_success_at`):
+  the first stale run at or past 24 h, if the previous run wasn't already past it, then not
+  again until GDACS has answered and failed for another 24 h (`_gdacs_staleness`). The alert is
+  the usual OnFailure one (the run exits 1; its last line ends `alerting for: GDACS stale for
+  26 h (floods/cyclones)`). Every other stale edition writes a `suppressed` line to the alert
+  log (`GDACS stale for 6 h (floods/cyclones); alerts at 24 h`, later `GDACS still stale, 32 h
+  ...; alerted when it passed 24 h`). If the previous status can't be read, or there is no
+  sources row, the run alerts. Until 21 Dec 2026 a GDACS failure failed the edition and
+  alerted from its second in a row (`ALERT_ON_SECOND_FAILURE`).
 - **Failed run:** `pipeline.py` exits 1 when anything failed (a failed edition or any of the
-  above, except GDACS's first failure in a row), or the run record couldn't be created;
+  above; GDACS only once it has been stale for 24 h), or the run record couldn't be created;
   systemd then runs `sentinel-pipeline-alert.service`
   (`notify_failure.py`, `OnFailure=` on the service). That alert is a POST to
   `NOTIFY_WEBHOOK_URL`, so it cannot be delivered while the Pi's own network or DNS is down:
@@ -66,8 +80,8 @@ failed (so it alerts) while the others still run.
   alert, so the OnFailure alert (`notify_failure.py`, which takes the edition and reason from the
   failed run's own lines in pipeline.log, only those since the unit's start time) and the
   stale-data and missed-slot alerts inside a run are all there; `pipeline.py` writes the
-  suppressed line (GDACS's first failure in a row, which never reaches `notify_failure.py`). Dry
-  runs write no suppressed line. Tests redirect the file (tests/conftest.py).
+  suppressed line (a stale GDACS below 24 h, or after its alert; those never reach
+  `notify_failure.py`). Dry runs write no suppressed line. Tests redirect the file (tests/conftest.py).
 - **Missed editions:** the first run after a gap checks the scheduled slots (09:00, 15:00,
   21:00 UTC, `runs.SCHEDULE_UTC_HOURS`, the same as `sentinel-pipeline.timer`) between the
   previous run record and its own, and sends one alert naming the slots with no
@@ -102,8 +116,10 @@ due to the relative import of `config`.
 - OpenAQ rate limiting: some sensor requests return 429 (3 in edition 25). Mitigated with
   `time.sleep(0.5)` between requests and a cap of `MAX_LOCATIONS` (120) stations, the most
   recently reporting first.
-- GDACS is slow, and sometimes hangs for hours: see *Data Sources* and *Decisions (29 Oct 2026): GDACS*
-  in docs/severity-pipeline.md.
+- GDACS is slow, answers 400s that are its own database pool timing out, and sometimes hangs
+  for hours: it goes stale instead of failing the edition (*Alerts*); see *Data Sources* and
+  *Decisions (29 Oct 2026): GDACS* and *Decisions (21 Dec 2026): GDACS stale, not failed* in
+  docs/severity-pipeline.md.
 - aqi_readings upserts need a unique constraint on (location_id, parameter, recorded_at).
   It is in place (every run's upsert on that conflict key succeeds); for a fresh database:
   `ALTER TABLE aqi_readings ADD CONSTRAINT aqi_readings_location_param_time_key UNIQUE (location_id, parameter, recorded_at);`
@@ -262,30 +278,37 @@ The severity stages keep their own windows: `fire_events` 14 days
   deletes them; editions 1-85 keep it in `pipeline_runs.sources`, editions from 86 don't
   have it
 - GDACS: two queries a run on the search API (`fetchers/gdacs.py`), filtered with
-  `eventlist` (the API ignores `eventtypes`): floods and cyclones first (~11
-  features, one page; what the desk levels, and the only one that can fail GDACS
-  for the run; from 27 Nov 2026 a 4xx/5xx answer is retried once, as one request
-  after `config.GDACS_HTTP_RETRY_WAIT_S` (60 s; 10 s until 29 Nov 2026),
-  `parts.floods_cyclones.retried`; if the retry times out, GDACS fails on
-  the HTTP error), then wildfires (~2 pages, Indonesia's match `country=IND`; if it
-  fails, fire items keep their last known alerts; from 28 Nov 2026 it retries an HTTP
-  error the same way, `parts.wildfires.retried`, 1 also when the query still failed).
-  Each query is all or nothing, and the two are independent (from 29 Nov 2026): the
-  wildfire query runs even when floods and cyclones failed, and `fetch_detailed()` then
-  raises `fetchers.PartialFetch` carrying the wildfire alerts and both queries' parts.
-  `pipeline._run_fetcher` classifies GDACS on the floods and cyclones error (a timeout
-  stays soft) and keeps the rest, so the fire desk uses that run's wildfire alerts.
-  `fetch()` alone (backfill) raises the query's own error. Until 28 Nov 2026 a third query
+  `eventlist` (the API ignores `eventtypes`): floods and cyclones first (~11 features, one
+  page; what the desk levels), then wildfires (~2 pages, Indonesia's match `country=IND`; the
+  fire desk's forest-fire trigger). Each query is all or nothing, and the two are independent:
+  the wildfire query runs even when floods and cyclones failed. A failure of either leaves
+  GDACS stale for the run, not failed (*Alerts*): `fetch_detailed()` raises
+  `fetchers.PartialFetch` with what did answer (rows, alerts, `floods_cyclones_ok`,
+  `wildfires_ok`, both queries' `parts`) and `pipeline._run_fetcher` keeps it. The desk reads
+  `floods_cyclones_ok`, the fire desk `wildfires_ok`, so a stale wildfire query doesn't freeze
+  floods and cyclones, nor the other way round. `fetch()` alone (backfill) raises only the
+  floods and cyclones error. **One retry layer** (from 21 Dec 2026): every request is a single
+  try, with no retry from the shared HTTP layer (`timeout_retries=0`) and none after an HTTP
+  error (the 10 s and then 60 s retry of 27 Nov to 20 Dec are gone: stacked, they ran up to
+  ~10 min on a GDACS that was down). A query that failed is tried once more by the pipeline
+  late in the run (`_retry_failed_gdacs`): after the other three fetchers, at least
+  `config.GDACS_LATE_RETRY_MIN_GAP_S` (180 s) after the failed try and before anything reads
+  GDACS, so an answer reaches the same edition. Only the failed query runs again
+  (`fetch_detailed(resume=extras["resume"])`); the result is built again from both. Every
+  captured 400 is GDACS's own `Timeout expired. ... obtaining a connection from the pool`
+  (its database pool), so nothing we send causes it. Read timeout `config.GDACS_READ_TIMEOUT_S`,
+  90 s (the others keep 30 s); each page's time is logged. Until 28 Nov 2026 a third query
   fetched earthquakes for `events` only (best effort); USGS levels the desk's quakes and
   nothing read GDACS's. Its rows stay in `events` until the 60-day cleanup, archived
-  first like every GDACS row. Each query's status, count, time, retries and error go into
-  `pipeline_runs.sources.GDACS.parts`, failed queries included (until 29 Nov 2026 a failed
-  floods and cyclones query left no parts). Every 4xx/5xx answer GDACS gives (also one the
-  retry got past), and a 200 that isn't JSON, is in `parts.<query>.http_errors` (`page`, `attempt`,
-  `status`, `url`, `body` = the first 500 characters, `took_s`; credentials stripped by
-  `runs.redact_part`), and a failed query has `parts.<query>.url`, the last request it made
-  (from 18 Dec 2026). Read timeout `config.GDACS_READ_TIMEOUT_S`, 90 s
-  (the others keep 30 s); each page's time is logged. GDACS's `events` rows are now only
+  first like every GDACS row. Each query's status, count, time, `attempt` and error go into
+  `pipeline_runs.sources.GDACS.parts`, failed queries included. `attempt` is the try that gave
+  the record (1, or 2 for the late retry); after a late retry the part also has `first_try`
+  (`status`, `error`, `duration_s` of the first try) and the `http_errors` of both tries.
+  Every 4xx/5xx answer GDACS gives (also one the late retry got past), and a 200 that isn't
+  JSON, is in `parts.<query>.http_errors` (`page`, `attempt`, `status`, `url`, `body` = the
+  first 500 characters, `took_s`; credentials stripped by `runs.redact_part`), and a failed
+  query has `parts.<query>.url`, the last request it made. (`parts.<query>.retried`, the 60 s
+  retry, was recorded from 27 Nov to 20 Dec 2026.) GDACS's `events` rows are now only
   floods and cyclones in the India box, so a quiet stretch can leave none: the staleness
   check logs that and doesn't alert (`SPARSE_SOURCES`)
 - USGS: earthquakes (India bbox, min magnitude 4.0), the 90 days up to the run: since
@@ -382,7 +405,8 @@ stored one while the episode is the same. Close rule: a cyclone whose latest adv
 (`todate`) is older than `gdacs.lifecycle.cyclone_finished_after_hours` (24) is
 finished even while GDACS lists it as current (`advisories_stopped`; reconcile's
 `ended`): the open item closes with that run's data, and it reopens only on a new
-advisory.
+advisory. While GDACS's floods and cyclones query is stale (a failed run, not a quiet one) this
+rule isn't read: no cyclone closes and no flood or cyclone level drops until GDACS answers.
 India's outline is `data/india_outline.geojson` (see data/README.md).
 `air.py` adds one national air-quality item (`air:IN`). Primary source: CPCB's
 real-time AQI on data.gov.in (`datagov.py`, 4 requests): CPCB's own sub-indices,
@@ -523,19 +547,14 @@ created_at: timestamptz
   source failed for the run, without halting the others
 - Log clearly: source name, rows fetched, rows upserted, any errors
 - Never hardcode credentials, always read from environment variables
-- Timeouts (after the retries): GDACS never fails the run; FIRMS fails it only if
-  FIRMS also timed out in the previous run (`FAIL_ON_SECOND_TIMEOUT` in pipeline.py,
-  read from its `sources.last_status`); other sources fail at once. Any other
-  fetch error fails the run at once; for GDACS that means only its floods and
-  cyclones query, after its one retry of an HTTP error (the wildfire and earthquake
-  queries never fail the run). A GDACS failure fails the edition but alerts only if
-  GDACS's `sources.last_status` from the previous run is `error` too
-  (`ALERT_ON_SECOND_FAILURE` in pipeline.py, read before this run records its own; if
-  it can't be read, it alerts). A GDACS timeout isn't a failure, so a failure after one
-  doesn't alert; a failed `events` write also records `error`, so a failure after one does.
+- Failures (after the retries): GDACS never fails the run, whether it times out or answers
+  an error: it goes stale (`runs.STALE_ON_FAILURE`, *Alerts*), after the pipeline's one late
+  retry of the query that failed. FIRMS fails it only if FIRMS also timed out in the previous
+  run (`FAIL_ON_SECOND_TIMEOUT` in pipeline.py, read from its `sources.last_status`); other
+  sources fail at once. Any other fetch error fails the run at once.
 - A run that fails (exit 1; see *Alerts* for what marks the edition failed and for
-  GDACS's second-failure rule), or where
+  GDACS's 24 h rule), or where
   FIRMS/USGS/OpenAQ go stale, sends an alert via
   notify.py if NOTIFY_WEBHOOK_URL is set (FIRMS's age: its newest observation on its
   `sources` row; USGS's: its newest row in `events`; OpenAQ's: `aqi_readings`); GDACS is event-driven and
-  is never alerted on row age, only on the fetch itself failing
+  is never alerted on row age, only on the fetch itself staying stale for 24 h
