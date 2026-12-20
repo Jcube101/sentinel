@@ -51,6 +51,7 @@ which no longer does).
 | A GDACS failure fails the edition but alerts only from the second in a row: GDACS's `sources.last_status` from the previous run must be `error` too (`ALERT_ON_SECOND_FAILURE`, *Decisions (29 Nov 2026)*) | 29 Nov | Offline tests: a first failure exits 0 with the edition failed and an open cyclone last-known; a second in a row, or a first one alongside any other failure, exits 1. A dry run with GDACS forced to fail read GDACS's `ok` from edition 120 and exited 0. Live check: the next GDACS failure |
 | GDACS queries independent: the wildfire query runs even when floods/cyclones failed, and its alerts are kept (`fetchers.PartialFetch`; the fire desk reads `wildfires_ok`, not GDACS's status); `parts` for every query, failed ones included (status, error, retried); the HTTP-error retry waits 60 s (`config.GDACS_HTTP_RETRY_WAIT_S`, was 10 s). Edition status rules unchanged | 29 Nov | Offline tests, failing on the old code (the wildfire query never asked, no parts in the record, the fire desk dropping the alerts, a 10 s wait); dry run. A dry run with the floods/cyclones request forced to answer 400 waited 60 s, retried, ran wildfires (164 features, 14 India alerts kept) and would have recorded both queries' parts, the edition failed without an alert. Live check: the next floods/cyclones failure's `parts` |
 | GDACS goes stale, not failed (`runs.STALE_ON_FAILURE`): the edition stays ok, items stay last-known, nothing closes or drops (`desk.gdacs_floods_cyclones_ok`, `wildfires_ok`); one retry layer (the shared layer's off, the 60 s retry gone) and one late retry after the other fetchers, 180 s floor (`_retry_failed_gdacs`); alert once GDACS has been stale for 24 h (`_gdacs_staleness`, `config.GDACS_STALE_ALERT_AFTER_H`); `parts.<query>.attempt` and `first_try` replace `retried`. Replaces the 29 Nov rule above (*Decisions (21 Dec 2026)*) | 21 Dec | Offline tests (43 fail on the old code: the stale edition, nothing closing over four stale editions, no stacked retries, the late retry, the 24 h alert and no repeat alerts). Three dry runs on real data on 21 Dec, an open cyclone seeded in memory: *normal* (both queries answered in 8 s; nothing stale; the seeded cyclone, absent from GDACS's list, closed as before; exit 0, 406 s), *both queries forced to answer GDACS's own pool-timeout 400* (edition would be ok, `GDACS stale (floods/cyclones, wildfires failed), its items last-known`; retry at +183 s, failed again; the seeded cyclone stayed open at Level 3, last-known, `changes: none`; fire items kept; exit 1 and an alert, since GDACS's last good fetch, 19 Dec 15:03 UTC, is 30 h old; 472 s) and *first try forced to fail* (the retry at +182 s read the real GDACS, 13 and 124 features, `late retry ...: answered`; exit 0; 442 s). The runs are dominated by the air stage's OpenAQ fallback this evening (data.gov.in had 3 cities; about 5 min); a forced failure costs about a minute more than a normal run (the 180 s floor; the failures were instant), a real pool-timeout 400 arrives 40-74 s into the request (not instantly as forced here), so a real failure costs about 1.5-2.5 min per try, the retry's wait overlapping the USGS and OpenAQ fetches, and a GDACS that hangs costs at most 4 requests of 90 s (6 min), where the stacked retries ran up to ~9-12 min (estimates from the timeouts, not measured). Live check: the first edition after the merge (the 14:30 IST one) |
+| An edition that is ok exits 0, always; an ok edition's alert is sent by the run (`notify_failure.alert_ok_edition`, one message, same channel and `alerts.log`), exit 1 and the OnFailure alert only for a failed edition (*Decisions (21 Dec 2026)*, point 7) | 21 Dec | Offline tests (20 fail on the old code: an ok edition from a GDACS outage past 24 h, a failed `events` / `aqi_readings` write, the archive, a dry run, the one-alert-per-outage count, a refused webhook; 3 guard that a failed edition still exits 1 and sends no second message). Dry run on real data on 21 Dec with both GDACS queries forced to GDACS's own 400 and an open cyclone seeded in memory: `run: dry run ok (GDACS stale (floods/cyclones, wildfires failed), its items last-known); alerting for: GDACS stale for 30 h`, **exit 0** (it was 1 before), nothing sent, nothing in `alerts.log`; 470 s. The alert's text and the send are tested offline with a fake webhook, not sent for real. Live check: the 14:30 IST edition |
 | Only Orange and Red GDACS wildfire alerts lift a fire state to Level 3 (`fire.gdacs_wildfire_alert_levels`); Green alerts are dropped | 15 Nov | Dry run: Madhya Pradesh (Level 3 since edition 59 on Green alerts, 0.88× norm) de-escalates to Level 1. Live check: pending |
 
 ## The problem
@@ -437,9 +438,9 @@ migration 009 nothing on the site reads `events`.
    a severity stage; or the edition's own record (run row, `severity_config`, sources).
    Everything else (the `events` and `aqi_readings` writes, the local archive and FIRMS
    hotspots in it, OpenAQ while data.gov.in set the air item) leaves the edition ok.
-5. **The alert is unchanged.** Any failure, whether it fails the edition or not, still
-   exits 1 and sends the OnFailure alert; the run's last log line (in the alert's log tail)
-   says which: `run: edition N failed (desk sources failed: GDACS)` or `run: edition N ok
+5. **The alert is unchanged** (until 21 Dec 2026: an ok edition's alert no longer leaves
+   through exit 1, see *Decisions (21 Dec 2026)*, point 7). Any failure, whether it fails the
+   edition or not, still alerts; the run's last log line (in the alert's log tail) says which: `run: edition N failed (desk sources failed: GDACS)` or `run: edition N ok
    (the desk is complete); alerting for: events upsert`. (GDACS alerts only once it has
    been stale for 24 h, from 21 Dec 2026: *Decisions (21 Dec 2026)*; from 29 Nov to 20 Dec
    only from its second failure in a row.)
@@ -538,7 +539,7 @@ open flood or cyclone is only as old as its last good fetch.
    It alerts when that is 24 h or more (or GDACS never answered), and the previous run
    wasn't already past it (`last_status` `stale` and `last_attempt_at - last_success_at`
    >= 24 h); then no more alerts until GDACS has answered and failed for another 24 h.
-   The alert is the usual OnFailure one (the run exits 1; its last line says
+   The run sends that alert itself and exits 0 (point 7; its last line says
    `alerting for: GDACS stale for 26 h (floods/cyclones)`). Every other stale edition logs
    the decision as a `suppressed` line in `logs/alerts.log` (`GDACS stale for 6 h
    (floods/cyclones); alerts at 24 h`, then `GDACS still stale, 32 h ...; alerted when it
@@ -548,6 +549,21 @@ open flood or cyclone is only as old as its last good fetch.
 6. **Expected on the first edition after the merge.** GDACS's last good fetch was
    19 Dec 15:03 UTC and the previous status is `error`, not `stale`, so if GDACS is
    still failing then, that edition alerts once, then the rule above.
+7. **An ok edition exits 0, always** (the same day, decided by Job after the first dry run
+   exited 1 for an ok edition). Until then every alert left through exit 1: an edition that
+   was ok still showed `sentinel-pipeline.service` as failed, and the one email said "Sentinel
+   pipeline FAILED". Now exit 1 is only for an edition that failed (a desk source, a stage, its
+   record), and systemd's OnFailure hook sends that one alert, as before. An ok edition with
+   something to report (a stale GDACS past 24 h, a failed `events` / `aqi_readings` write, the
+   archive, a non-desk fetch) calls `notify_failure.alert_ok_edition()` after its last log
+   line: one message with every reason (`Sentinel pipeline alert: edition N ok, ...`), the same
+   channel and the same `alerts.log` line (`sent` or `failed`), no `systemctl`, and never a
+   change to the exit code. `notify_failure.py` itself can't run for a clean exit (systemd
+   starts it only when the unit fails), so the run calls its code. A failed edition sends no
+   second message: what else alerts rides in its last line (`; also ...`). The rules for when
+   to alert are unchanged for every source; only how the message leaves changed. Dry runs
+   send and log nothing (their last line still says `alerting for`). If the webhook is down,
+   the alert is lost, `failed` in `alerts.log`, as the OnFailure one was.
 
 ## Follow-ups (not scheduled)
 First listed 21 Oct 2026, when the spec was completed; reviewed 30 Oct 2026.

@@ -614,3 +614,22 @@ says nothing about whether anything was lost.
 
 Keep the evidence in the record before deciding: the `http_errors` field was a few lines of
 code and turned a guess into a decision.
+
+---
+
+## An Exit Code Says What Happened, Not Who Should Be Told
+
+Every alert in the pipeline left through exit 1: systemd saw the unit fail and ran the
+OnFailure hook, which sent the email. That was simple, and it worked while "alert" and
+"failed" meant the same thing. Then editions that were ok began to alert (a failed archive,
+a failed `events` write, and from 21 Dec a GDACS outage past 24 h), and each one showed the
+unit as failed and sent an email titled FAILED for an edition that had published its desk.
+The first dry run of the GDACS change exited 1 for an ok edition, which is how it showed.
+
+The exit code is the run's own status: monitoring, `systemctl is-active` and the next person
+to read the journal take it at its word. A message to a person is a separate decision, so an
+ok edition now sends its own alert (the same channel and the same `alerts.log`) and exits 0,
+and only a failed edition exits 1. The cost is that the alert path now runs inside the
+pipeline, so it must never raise into it: a failed send is logged and the edition stays ok.
+When a status and a notification are one signal, the first time they need to differ is the
+time to split them.
