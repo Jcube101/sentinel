@@ -48,7 +48,9 @@ earlier writes stand.
 1. Run record: a `pipeline_runs` row; its id is the edition number, and it keeps the
    thresholds (severity.toml) the edition runs with
 2. Fetchers: FIRMS, GDACS, USGS, OpenAQ (EONET was retired on 17 Nov 2026; its rows stay
-   in `events`)
+   in `events`). A GDACS query that failed is tried once more after the other three
+   (`_retry_failed_gdacs`); if it still fails, GDACS is stale for the run, never a failed
+   edition
 3. Writes: `events` (GDACS, USGS; FIRMS hotspots go only to the fire stages and
    the local archive), `aqi_readings`, then each source's freshness on `sources`
 4. Fire events (`fire.py`): FIRMS hotspots clustered into `fire_events` by district
@@ -62,8 +64,9 @@ earlier writes stand.
 10. Staleness check, then the run record is closed as ok or failed. Failed only when
     something the desk depends on failed (a desk source, a severity stage, the edition's own
     record); any other failure (the `events` / `aqi_readings` writes, the local archive)
-    leaves it ok but still alerts. A GDACS failure fails the edition but alerts only when
-    GDACS failed in the previous run too (pipeline/CLAUDE.md, *Alerts*)
+    leaves it ok but still alerts. GDACS is not a desk source: a stale GDACS (a query failed
+    after its late retry) keeps its items last-known, leaves the edition ok and alerts once it
+    has been stale for 24 h (pipeline/CLAUDE.md, *Alerts*)
 
 ## Working rules
 - **Worktrees:** the timer runs whatever is checked out in the main checkout, so it stays

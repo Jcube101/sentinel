@@ -102,6 +102,7 @@ shows the latest edition, and updates itself after a deploy (plan, section 9).
 | Nov 2026 | The site moves to its own domain, sentinel.job-joseph.com (the Render address still answers) |
 | Nov 2026 | Fire items close after five complete days below Level 2 (was 48 h); a close line against flicker was tested and rejected |
 | Nov 2026 | EONET retired from edition 86 (its `events` rows kept); an edition fails only when something the desk depends on failed, and every failure still alerts |
+| Dec 2026 | GDACS goes stale instead of failing the edition (decided 21 Dec; its 400s are its own database pool timing out): items stay last-known, nothing closes while it is down, one late retry in the run, an alert only after 24 h stale |
 | Nov 2026 | Link previews show a paper card: the level squares over the masthead's SENTINEL |
 
 ---

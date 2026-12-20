@@ -63,12 +63,15 @@ Spec, decisions, status and follow-ups: `docs/severity-pipeline.md`.
       vacuumed (29–30 Oct)
 - [x] Cyclones close 24 h after their last advisory; latest wind, peak, track and
       landfall from GDACS's advisory timeline (30 Oct, live in edition 32)
+- [x] GDACS stale, not failed (21 Dec 2026): an outage no longer fails the edition; flood and
+      cyclone items stay last-known and nothing closes while it is down; one retry layer and
+      one late retry in the run; an alert once it has been stale for 24 h (the 25 Dec decision)
 - [ ] Open follow-ups (detail in the spec, *Follow-ups*): the static mask rebuild
       once SP covers Oct–Dec 2026 (the live vs archive fire counts are answered for Aug–Sep),
       fire threshold tuning, static mask gaps,
       data.gov.in reliability, the cyclone reopen path (tested offline only), and two
       rules not yet exercised live (the air fallback's older-data guard, FIRMS failing
-      only on a second timeout)
+      only on a second timeout, GDACS going stale on a live failure)
 
 ## Phase 3 — Pipeline Enhancements (FUTURE 💡)
 - [ ] Additional data source for floods (GDACS coverage is thin)

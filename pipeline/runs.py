@@ -32,6 +32,12 @@ SOURCE_IDS = {
     "OpenAQ": "OPENAQ",
 }
 
+# Sources whose failed fetch (an HTTP error or a timeout, after the late retry) does not fail the
+# edition: the desk carries their items as last-known, and the sources row says "stale" (migration
+# 010). The run record keeps the real outcome (error or timeout): the site words that as "didn't
+# answer", where its own reading of "stale" is "sent old data".
+STALE_ON_FAILURE = {"GDACS"}
+
 # Sources that always return rows when healthy, so an empty fetch is not a
 # good fetch (the "OpenAQ empty pull" case). GDACS can be quiet.
 DENSE_SOURCES = {"FIRMS", "USGS", "OpenAQ"}
@@ -53,14 +59,16 @@ class FetchResult:
     error: str | None
     duration_s: float
     extras: dict = field(default_factory=dict)  # fetch_detailed() side data, e.g. GDACS alerts
+    ended_at: float | None = None               # time.monotonic() when the fetch ended (the late retry's wait)
 
 
-def classify(name: str, rows: list, error: Exception | None, timed_out: bool, soft_timeout: bool) -> tuple[bool, str]:
-    """Return (ok, status) for one fetch."""
+def classify(name: str, rows: list, error: Exception | None, timed_out: bool, carries_on: bool) -> tuple[bool, str]:
+    """Return (ok, status) for one fetch. carries_on (STALE_ON_FAILURE): a timeout or an error
+    leaves ok True, the source's items going last-known instead of failing the edition."""
     if timed_out:
-        return soft_timeout, "timeout"
+        return carries_on, "timeout"
     if error is not None:
-        return False, "error"
+        return carries_on, "error"
     if not rows and name in DENSE_SOURCES:
         return True, "empty"  # not a run failure (the staleness check owns that)
     return True, "ok"
@@ -161,9 +169,11 @@ def source_updates(
         if status == "ok" and not written.get(name, False):
             status, error = "error", f"fetched {len(result.rows)} rows but the Supabase write failed"
         good = status == "ok"
+        # A failed fetch of a STALE_ON_FAILURE source: its row says "stale", the run record the outcome.
+        row_status = "stale" if name in STALE_ON_FAILURE and result.status in ("timeout", "error") else status
 
         newest = newest_observation(name, result.rows) if good else None
-        update, new_data = freshness_update(status, error, len(result.rows), newest, previous.get(sid),
+        update, new_data = freshness_update(row_status, error, len(result.rows), newest, previous.get(sid),
                                             run_id, now)
         updates[sid] = update
 

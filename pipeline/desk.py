@@ -487,6 +487,17 @@ def reconcile(existing: dict[str, dict], candidates: list[Candidate], *, categor
 
 # --- stage ---------------------------------------------------------------------
 
+def gdacs_floods_cyclones_ok(result) -> bool:
+    """Whether GDACS's floods and cyclones query answered this run (extras["floods_cyclones_ok"], set
+    by fetchers/gdacs.py: its other query can fail without costing the desk its floods and cyclones).
+    A fetcher that gives no flag (a fake, or a fetch that failed outright) is judged on its status.
+
+    While it didn't, the desk has no GDACS candidates and the stored flood and cyclone items stay
+    open as last-known: nothing closes (a cyclone's 24 h advisory clock included, which only reads a
+    candidate), nothing drops a level. They are judged again, on the rules as written, when it answers."""
+    return bool(result.extras.get("floods_cyclones_ok", result.status == "ok"))
+
+
 def load_items(supabase, categories: set[str], candidate_ids: list[str]) -> dict[str, dict]:
     """Open items in these categories, plus any stored item a candidate matches."""
     resp = (supabase.table(ITEMS_TABLE).select("*")
@@ -518,7 +529,7 @@ def run_desk(supabase, run_id: int | None, results: dict, now: datetime, *,
     """
     cfg = cfg or severity_config.load()
     usgs, gdacs = results["USGS"], results["GDACS"]
-    usgs_good, gdacs_good = usgs.status == "ok", gdacs.status == "ok"
+    usgs_good, gdacs_good = usgs.status == "ok", gdacs_floods_cyclones_ok(gdacs)
     alerts = gdacs.extras.get("alerts", []) if gdacs_good else []
 
     quakes = quake_candidates(usgs.rows, cfg, now, km_from_india) if usgs_good else []

@@ -26,12 +26,17 @@ def _firms_row(hours_ago):
     ("FIRMS", [], None, False, False, (True, "empty")),     # dense source, nothing back
     ("OpenAQ", [], None, False, False, (True, "empty")),
     ("GDACS", [], None, False, True, (True, "ok")),         # event-driven: quiet is fine
-    ("GDACS", [], TimeoutError(), True, True, (True, "timeout")),    # soft timeout
+    ("GDACS", [], TimeoutError(), True, True, (True, "timeout")),    # a failure of either kind leaves it ok:
+    ("GDACS", [], ValueError("400 Client Error"), False, True, (True, "error")),   # GDACS goes stale, the edition stays
     ("USGS", [], TimeoutError(), True, False, (False, "timeout")),
     ("USGS", [], ValueError("bad json"), False, False, (False, "error")),
 ])
 def test_classify(name, rows, error, timed_out, soft, expected):
     assert runs.classify(name, rows, error, timed_out, soft) == expected
+
+
+def test_only_gdacs_is_stale_on_failure():
+    assert runs.STALE_ON_FAILURE == {"GDACS"}
 
 
 # --- newest_observation -----------------------------------------------------
@@ -114,6 +119,28 @@ def test_failed_write_is_not_a_good_fetch():
     assert "last_success_at" not in u and summary["USGS"]["new_data"] is False
 
 
+@pytest.mark.parametrize("status, error", [("error", "400 Client Error"), ("timeout", "read timed out")])
+def test_a_failed_gdacs_fetch_is_stale_on_its_sources_row_and_keeps_its_outcome_in_the_run_record(status, error):
+    # sources.last_status says "stale" (migration 010) and is what the 24 h alert reads; the run record the
+    # site reads keeps the outcome, because it words "stale" as "sent old data" and an error as "didn't answer".
+    updates, summary = _updates([_result("GDACS", status=status, error=error)])
+    u = updates["GDACS"]
+    assert (u["last_status"], u["last_error"]) == ("stale", error)
+    assert "last_success_at" not in u and "newest_observation_at" not in u
+    assert summary["GDACS"]["status"] == status and summary["GDACS"]["new_data"] is False
+
+
+def test_a_gdacs_fetch_that_could_not_be_stored_is_an_error_not_stale():
+    updates, summary = _updates([_result("GDACS", [_firms_row(1)])], written={"GDACS": False})
+    assert updates["GDACS"]["last_status"] == "error" and summary["GDACS"]["status"] == "error"
+
+
+@pytest.mark.parametrize("name, sid", [("USGS", "USGS"), ("FIRMS", "FIRMS"), ("OpenAQ", "OPENAQ")])
+def test_another_source_that_failed_is_an_error_not_stale(name, sid):
+    updates, _ = _updates([_result(name, status="error", error="500 Server Error")])
+    assert updates[sid]["last_status"] == "error"
+
+
 def test_quiet_sparse_source_is_good_without_observation():
     updates, summary = _updates([_result("GDACS", [])])
     assert updates["GDACS"]["last_success_at"] == NOW.isoformat()
@@ -137,7 +164,7 @@ def test_gdacs_error_record_is_redacted_in_the_run_summary(monkeypatch):
     # The record carries GDACS's own text and the request's url into a table anyone can read.
     monkeypatch.setattr(config, "FIRMS_MAP_KEY", "a" * 32)
     url = "https://www.gdacs.org/gdacsapi/api/events/geteventlist/SEARCH?fromDate=2026-09-18&api_key=" + "a" * 32
-    parts = {"wildfires": {"status": "error", "features": 0, "duration_s": 3.1, "retried": 1, "error": "400 for url: " + url,
+    parts = {"wildfires": {"status": "error", "features": 0, "duration_s": 3.1, "attempt": 2, "error": "400 for url: " + url,
                            "url": url, "http_errors": [{"page": 1, "attempt": 1, "status": 400, "url": url,
                                                          "body": "token " + "a" * 32 + " rejected", "took_s": 61.0}]}}
     result = FetchResult("GDACS", [], True, "ok", None, 5.6, {"alerts": [], "parts": parts})
@@ -146,7 +173,7 @@ def test_gdacs_error_record_is_redacted_in_the_run_summary(monkeypatch):
     assert "a" * 32 not in str(wf)
     assert wf["url"].endswith("api_key=***") and wf["http_errors"][0]["url"].endswith("api_key=***")
     assert wf["http_errors"][0]["body"] == "token *** rejected"
-    assert (wf["http_errors"][0]["status"], wf["http_errors"][0]["took_s"], wf["retried"]) == (400, 61.0, 1)
+    assert (wf["http_errors"][0]["status"], wf["http_errors"][0]["took_s"], wf["attempt"]) == (400, 61.0, 2)
 
 
 def test_openaq_maps_to_sources_id():
