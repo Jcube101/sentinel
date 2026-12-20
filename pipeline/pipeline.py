@@ -13,6 +13,7 @@ from supabase import Client, create_client
 import alert_log
 import archive
 import notify
+import notify_failure
 import runs
 import severity_config
 from config import (
@@ -68,8 +69,8 @@ AQI_STALENESS_THRESHOLD = timedelta(hours=48)
 # produce an identical "no new rows" signal, so row age is not a reliable
 # tripwire for it (nor was it for EONET, read until 17 Nov 2026, whose history
 # had a 28-day gap between active days with nothing wrong, see AUDIT.md). For
-# GDACS the reliable signal is whether the fetch itself succeeded, which is
-# already what fails the run and fires the OnFailure alert; row age is still
+# GDACS the reliable signal is whether the fetch itself succeeded, which makes it
+# stale for the run and alerts once it has stayed stale for 24 h; row age is still
 # logged for visibility but never triggers a WARNING or a staleness
 # notification. No rows at all is the same signal: since 28 Nov 2026 GDACS writes
 # only floods and cyclones in the India box (no earthquakes), and the 60-day
@@ -123,7 +124,7 @@ EVENT_SOURCES = ("GDACS", "USGS")
 # goes stale, see above), OpenAQ's when the air item fell back to it from data.gov.in, a severity stage,
 # or the edition's own record (run row, severity_config, sources). Anything else (the
 # events / aqi_readings writes, the local archive, OpenAQ while data.gov.in set the air
-# item) leaves the edition ok, but the run still exits 1, so it alerts as before.
+# item) leaves the edition ok: it exits 0 and the run sends its alert itself (notify_failure.alert_ok_edition).
 DESK_SOURCES = ("FIRMS", "USGS")
 
 
@@ -458,7 +459,7 @@ def run(dry_run: bool = False):
     # Run record + source freshness (runs.py) and the severity stages. A failure here
     # fails the edition, so it alerts, but never stops the events / aqi_readings writes.
     runs_ok = True
-    # Failures the desk doesn't depend on: they alert (exit 1), the edition stays ok.
+    # Failures the desk doesn't depend on: they alert, the edition stays ok and exits 0.
     alert_only: list[str] = []
 
     # The thresholds this edition runs with: stored on its run record and
@@ -747,17 +748,20 @@ def run(dry_run: bool = False):
             logger.error("runs: could not close run record %d — %s", run_id, exc)
             runs_ok = False
 
-    # Whether to alert (exit 1): any failure. A stale GDACS alerts once it has been stale for
-    # GDACS_STALE_ALERT_AFTER_H hours (_gdacs_staleness), through the same path as any failure
-    # that leaves the edition ok; before that, and for the rest of one outage, it is only logged.
+    # The exit code is the edition's: 1 only when it failed (the desk's own failure, a stage, its record),
+    # and then systemd runs notify_failure.py (OnFailure=), the one alert, which names alert_only in the run's
+    # last line. An edition that is ok exits 0 even with something to report (alert_only): it sends that
+    # alert itself, once, below. A stale GDACS is in alert_only only once it has been stale for
+    # GDACS_STALE_ALERT_AFTER_H hours (_gdacs_staleness); before that, and for the rest of one outage, it
+    # is only logged.
     if gdacs_stale and gdacs_stale["alert"]:
         alert_only.append(gdacs_stale["note"])
-    alert = bool(alert_only) or bool(desk_failed) or not runs_ok
+    failed = edition_failed or not runs_ok
 
     # The last log line, so the failure alert's log tail says what failed.
     edition = f"edition {run_id}" if run_id is not None else "dry run" if dry_run else "run (no edition record)"
     also = f"; also {', '.join(alert_only)}" if alert_only else ""
-    if edition_failed:
+    if failed:
         what = (f"desk sources failed: {', '.join(desk_failed)}" if desk_failed
                 else "a severity stage or the run record failed, see above")
         logger.error("run: %s failed (%s)%s", edition, what, also)
@@ -768,11 +772,18 @@ def run(dry_run: bool = False):
             logger.error("run: %s ok (%s); alerting for: %s", edition, what, ", ".join(alert_only))
         else:
             logger.warning("run: %s ok (%s); no alert: %s", edition, what, gdacs_stale["note"])
-    # A decision not to alert is in the alert log too (the OnFailure alert, which writes the others, never runs).
+    # A decision not to alert is in the alert log too.
     if gdacs_stale and not gdacs_stale["alert"] and not dry_run:
         alert_log.record(outcome="suppressed", reason=f"{edition} ok; {gdacs_stale['note']}", edition=run_id)
 
-    return 1 if alert else 0
+    if failed:
+        return 1
+    if alert_only and not dry_run:              # a dry run says "alerting for" in its last line and sends nothing
+        try:                                    # after the last log line above, so the alert's log tail has it
+            notify_failure.alert_ok_edition(run_id, alert_only)
+        except Exception as exc:                # an alert must never change what the edition is
+            logger.error("alert: could not send the alert for edition %s — %s", run_id, exc)
+    return 0
 
 
 if __name__ == "__main__":

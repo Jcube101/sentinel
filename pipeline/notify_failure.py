@@ -7,6 +7,12 @@ an import error, an OOM kill, or anything else that ends the process before
 its own code gets a chance to run. Gathers unit status via `systemctl show`
 (no sudo needed for read access) and the tail of the durable logfile, then
 sends one alert with no secrets in it.
+
+An edition that is ok exits 0, so systemd never runs this file for it. When such an edition
+still has something to report (GDACS stale for 24 h, a failed events write, the archive),
+pipeline.py calls alert_ok_edition() below: the same alert channel, the same alerts.log line,
+one message, and no "FAILED" for a run that did not fail. A failed edition exits 1 and gets
+main()'s alert only, so nobody is told twice.
 """
 
 import os
@@ -87,6 +93,23 @@ def describe_failure(lines: list[str], status: str) -> tuple[int | None, str]:
     if last_error:
         return edition, f"no final run line; last error: {last_error}"
     return edition, f"no final run line in the log ({facts or 'status unknown'})"
+
+
+def alert_ok_edition(edition: int, reasons: list[str]) -> bool:
+    """One alert for an edition that is ok but has something to report (the run exits 0).
+
+    The subject names the edition and every reason; the body adds the end of pipeline.log, which
+    holds the run's last line (`run: edition N ok (...); alerting for: ...`). No systemctl: the
+    unit has not failed. Returns whether the webhook accepted it; the alerts.log line is made by
+    send_alert, with the edition."""
+    what = "; ".join(reasons)
+    body = (
+        f"Edition {edition} is ok (the run exited 0; the desk is published). It still has something to report:\n"
+        + "".join(f"- {r}\n" for r in reasons)
+        + f"\n--- last {LOG_TAIL_LINES} log lines ---\n{_log_tail()}"
+    )
+    return send_alert(f"Sentinel pipeline alert: edition {edition} ok, {what}", body,
+                      edition=edition, reason=f"edition {edition} ok; {what}")
 
 
 def main() -> int:

@@ -10,7 +10,8 @@ data.gov.in for the air item. It runs on the Raspberry Pi (jobpi) from a systemd
 
 ## Status (30 Oct 2026; GDACS rules 21 Dec 2026)
 Since 21 Dec 2026 a GDACS failure no longer fails an edition: GDACS goes stale, its items stay
-last-known, and it alerts once it has been stale for 24 h (*Alerts*, *Data Sources*).
+last-known, and it alerts once it has been stale for 24 h (*Alerts*, *Data Sources*). An
+edition that is ok exits 0, always; exit 1 (and the OnFailure alert) is for a failed edition.
 Severity pipeline complete (build steps 0-7, 21 Oct) and migrations 001-010 applied. Since
 then: the fixes after the editions 11-24 health review (28 Oct), complete fire days and the
 GDACS split (29 Oct), P1-P7 for the Situation Report (29 Oct), Part C (FIRMS out of
@@ -49,6 +50,9 @@ failed (so it alerts) while the others still run.
   (the `events` / `aqi_readings` writes, the local archive, OpenAQ while data.gov.in set the
   air item) leaves the edition ok and still alerts. The run's last log line says which:
   `run: edition N failed (...)` or `run: edition N ok (the desk is complete); alerting for: ...`.
+  **The exit code is the edition's** (since 21 Dec 2026): an edition that is ok exits 0, always,
+  and one that failed exits 1 (*Failed run*, below). Until then every alert left through exit 1,
+  so an ok edition showed the unit as failed and the email said FAILED.
 - **GDACS is stale, not failed** (since 21 Dec 2026): when either GDACS query (floods and
   cyclones, wildfires) still fails after its late retry, GDACS is stale for the run. The
   edition stays ok: flood and cyclone items stay last-known (nothing closes, no level drops,
@@ -58,19 +62,29 @@ failed (so it alerts) while the others still run.
   "didn't answer". It alerts once GDACS has been stale for 24 h
   (`config.GDACS_STALE_ALERT_AFTER_H`), counted from its last good fetch (`last_success_at`):
   the first stale run at or past 24 h, if the previous run wasn't already past it, then not
-  again until GDACS has answered and failed for another 24 h (`_gdacs_staleness`). The alert is
-  the usual OnFailure one (the run exits 1; its last line ends `alerting for: GDACS stale for
-  26 h (floods/cyclones)`). Every other stale edition writes a `suppressed` line to the alert
+  again until GDACS has answered and failed for another 24 h (`_gdacs_staleness`). The run
+  sends that alert itself (`notify_failure.alert_ok_edition`, *Ok edition's alert* below) and
+  exits 0; its last line ends `alerting for: GDACS stale for 26 h (floods/cyclones)`. Every
+  other stale edition writes a `suppressed` line to the alert
   log (`GDACS stale for 6 h (floods/cyclones); alerts at 24 h`, later `GDACS still stale, 32 h
   ...; alerted when it passed 24 h`). If the previous status can't be read, or there is no
   sources row, the run alerts. Until 21 Dec 2026 a GDACS failure failed the edition and
   alerted from its second in a row (`ALERT_ON_SECOND_FAILURE`).
-- **Failed run:** `pipeline.py` exits 1 when anything failed (a failed edition or any of the
-  above; GDACS only once it has been stale for 24 h), or the run record couldn't be created;
-  systemd then runs `sentinel-pipeline-alert.service`
-  (`notify_failure.py`, `OnFailure=` on the service). That alert is a POST to
+- **Failed run:** `pipeline.py` exits 1 only when the edition failed (a desk source, a
+  severity stage, the edition's own record, or the run record couldn't be created); systemd
+  then runs `sentinel-pipeline-alert.service` (`notify_failure.py`, `OnFailure=` on the
+  service), which sends the one alert, "Sentinel pipeline FAILED". Anything else that alerts
+  rides in the run's last line (`; also ...`), not in a second message. That alert is a POST to
   `NOTIFY_WEBHOOK_URL`, so it cannot be delivered while the Pi's own network or DNS is down:
   on 6 Nov 2026 two editions (14:30 and 20:30 IST) were lost that way with no message.
+- **Ok edition's alert** (since 21 Dec 2026): an edition that is ok exits 0, and systemd never
+  runs `notify_failure.py` for it. If it has something to report (a stale GDACS past 24 h, a
+  failed `events` / `aqi_readings` write, the local archive, a non-desk fetch), `pipeline.py`
+  calls `notify_failure.alert_ok_edition()` after its last log line: one message with every
+  reason, subject `Sentinel pipeline alert: edition N ok, <reasons>`, the end of pipeline.log
+  in the body, and one `alerts.log` line (`sent` or `failed`). It never changes the exit code (an
+  error in sending is logged), and a dry run sends nothing and logs nothing. A failed edition
+  sends none of this: its one alert is the OnFailure one.
 - **Alert log** (since 18 Dec 2026, `alert_log.py`): every alert is one line in
   `pipeline/logs/alerts.log`, beside pipeline.log and kept out of the journal (which evicts
   within hours): UTC time, `edition=`, `outcome=` (`sent`: the webhook answered 2xx; `failed`: tried
@@ -79,9 +93,9 @@ failed (so it alerts) while the others still run.
   256 KB, three backups (`alerts.log.1-3`). `notify.send_alert` writes the sent / failed line for every
   alert, so the OnFailure alert (`notify_failure.py`, which takes the edition and reason from the
   failed run's own lines in pipeline.log, only those since the unit's start time) and the
-  stale-data and missed-slot alerts inside a run are all there; `pipeline.py` writes the
-  suppressed line (a stale GDACS below 24 h, or after its alert; those never reach
-  `notify_failure.py`). Dry runs write no suppressed line. Tests redirect the file (tests/conftest.py).
+  stale-data, missed-slot and ok-edition alerts inside a run are all there; `pipeline.py` writes
+  the suppressed line (a stale GDACS below 24 h, or after its alert; no alert is made for those).
+  Dry runs write no suppressed line. Tests redirect the file (tests/conftest.py).
 - **Missed editions:** the first run after a gap checks the scheduled slots (09:00, 15:00,
   21:00 UTC, `runs.SCHEDULE_UTC_HOURS`, the same as `sentinel-pipeline.timer`) between the
   previous run record and its own, and sends one alert naming the slots with no
@@ -552,8 +566,8 @@ created_at: timestamptz
   retry of the query that failed. FIRMS fails it only if FIRMS also timed out in the previous
   run (`FAIL_ON_SECOND_TIMEOUT` in pipeline.py, read from its `sources.last_status`); other
   sources fail at once. Any other fetch error fails the run at once.
-- A run that fails (exit 1; see *Alerts* for what marks the edition failed and for
-  GDACS's 24 h rule), or where
+- A run that fails (exit 1; see *Alerts* for what marks the edition failed, for GDACS's 24 h
+  rule and for the alert of an ok edition, which exits 0), or where
   FIRMS/USGS/OpenAQ go stale, sends an alert via
   notify.py if NOTIFY_WEBHOOK_URL is set (FIRMS's age: its newest observation on its
   `sources` row; USGS's: its newest row in `events`; OpenAQ's: `aqi_readings`); GDACS is event-driven and

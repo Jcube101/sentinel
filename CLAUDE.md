@@ -66,7 +66,9 @@ earlier writes stand.
     record); any other failure (the `events` / `aqi_readings` writes, the local archive)
     leaves it ok but still alerts. GDACS is not a desk source: a stale GDACS (a query failed
     after its late retry) keeps its items last-known, leaves the edition ok and alerts once it
-    has been stale for 24 h (pipeline/CLAUDE.md, *Alerts*)
+    has been stale for 24 h (pipeline/CLAUDE.md, *Alerts*). The exit code is the edition's:
+    1 only for a failed edition (systemd then runs notify_failure.py, the one alert); an ok
+    edition exits 0, and if it has something to report it sends that one alert itself
 
 ## Working rules
 - **Worktrees:** the timer runs whatever is checked out in the main checkout, so it stays

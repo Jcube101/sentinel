@@ -397,10 +397,14 @@ low-value, append-only alert sink, but is worth adding if it's ever abused
 intentionally not written in any tracked file; read it from `.env` at
 runtime, never paste it into a commit, an issue, or chat.
 
-Two paths call it:
+Three paths call it:
 - **In-process**, from `_check_staleness()` inside `pipeline.py`, when a
   dense source crosses its threshold or any source has zero rows on record.
-- **Out-of-process**, via `sentinel-pipeline.service`'s `OnFailure=` hook,
+- **In-process, for an edition that is ok** (exit 0) but has something to
+  report (a GDACS outage past 24 h, a failed `events` or `aqi_readings`
+  write, the local archive): `pipeline.py` calls
+  `notify_failure.alert_ok_edition()`, one message with every reason.
+- **Out-of-process**, for an edition that failed (exit 1), via `sentinel-pipeline.service`'s `OnFailure=` hook,
   which runs `notify_failure.py` as a separate unit
   (`sentinel-pipeline-alert.service`). This exists specifically to catch
   failures the pipeline process can't self-report: an interpreter crash, an

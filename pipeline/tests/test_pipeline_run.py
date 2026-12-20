@@ -59,6 +59,11 @@ def _ops(db, table, op):
     return [payload for t, o, payload in db.calls if (t, o) == (table, op)]
 
 
+def _run_line(caplog):
+    """The run's closing line. An ok edition's alert logs after it (the webhook is unset in tests)."""
+    return next(m for m in reversed(caplog.messages) if m.startswith("run: "))
+
+
 def test_happy_path_writes_data_run_record_and_freshness(harness):
     assert harness.run() == 0
     db = harness.db
@@ -211,25 +216,25 @@ def test_fetcher_error_marks_run_failed_and_redacts(harness, monkeypatch):
 
 def test_events_write_failure_is_recorded_per_source(harness, caplog):
     harness.db.missing = {"events"}
-    assert harness.run() == 1                          # it alerts
+    assert harness.run() == 0                          # it alerts (the run sends it), and the edition is ok
     by_id = {r["id"]: r for r in harness.db.rows("sources")}
     assert by_id["USGS"]["last_status"] == "error"
     assert by_id["FIRMS"]["last_status"] == "ok"   # not stored in events
     assert by_id["OPENAQ"]["last_status"] == "ok"  # aqi_readings write still worked
     # The site doesn't read events: the edition is complete, so it isn't marked failed.
     assert harness.db.rows("pipeline_runs")[0]["status"] == "ok"
-    assert caplog.messages[-1] == "run: edition 1 ok (the desk is complete); alerting for: events upsert"
+    assert _run_line(caplog) == "run: edition 1 ok (the desk is complete); alerting for: events upsert"
 
 
 def test_aqi_readings_write_failure_alerts_but_the_edition_is_ok(harness):
     harness.db.missing = {"aqi_readings"}
-    assert harness.run() == 1
+    assert harness.run() == 0
     assert harness.db.rows("pipeline_runs")[0]["status"] == "ok"
 
 
 def test_local_archive_failure_alerts_but_the_edition_is_ok(harness, monkeypatch):
     monkeypatch.setattr(pipeline.archive, "run", lambda: 1)
-    assert harness.run() == 1
+    assert harness.run() == 0
     assert harness.db.rows("pipeline_runs")[0]["status"] == "ok"
 
 
@@ -238,7 +243,7 @@ def test_a_desk_source_error_fails_the_edition(harness, caplog, source):
     harness.fetchers[source] = _fetcher(exc=RuntimeError("500 Server Error"))
     assert harness.run() == 1
     assert harness.db.rows("pipeline_runs")[0]["status"] == "failed"
-    assert caplog.messages[-1] == f"run: edition 1 failed (desk sources failed: {source})"
+    assert _run_line(caplog) == f"run: edition 1 failed (desk sources failed: {source})"
 
 
 # --- GDACS: a failed query makes it stale for the run, never fails the edition (since 21 Dec 2026) ---------
@@ -310,7 +315,7 @@ def test_a_failed_gdacs_fetch_leaves_the_edition_ok_and_gdacs_stale(harness, cap
     assert run["sources"]["GDACS"]["status"] == outcome and run["sources"]["GDACS"]["error"]   # what the site words "didn't answer"
     gdacs = _gdacs_row(harness)
     assert gdacs["last_status"] == "stale" and gdacs["last_success_at"] == answered   # migration 010's value
-    assert caplog.messages[-1].startswith("run: edition 1 ok (GDACS stale (fetch failed), its items last-known); no alert: "
+    assert _run_line(caplog).startswith("run: edition 1 ok (GDACS stale (fetch failed), its items last-known); no alert: "
                                           "GDACS stale for 6 h (fetch); alerts at 24 h")
 
 
@@ -335,7 +340,7 @@ def test_a_stale_gdacs_carries_its_items_last_known_and_closes_nothing_for_four_
         item = _cyclone(harness)
         assert (item["status"], item["severity_level"], item["last_known"]) == ("open", 4, True)
         _hours_pass(harness, 6)
-    assert codes == [0, 0, 0, 1]                  # only the 4th (24 h without an answer) alerts
+    assert codes == [0, 0, 0, 0]                  # the 4th (24 h without an answer) alerts, and exits 0 like the rest
     assert [r["status"] for r in harness.db.rows("pipeline_runs")] == ["ok"] * 4
     assert {(s["item_id"], s["last_known"], s["change"]) for s in harness.db.rows("desk_item_snapshots")} == {
         ("cyclone:GDACS-TC-9", True, None)}
@@ -385,8 +390,8 @@ def test_a_stale_gdacs_still_alerts_with_an_alert_only_failure(harness, caplog):
     _gdacs_state(harness)
     harness.fetchers["GDACS"] = _gdacs_error()
     harness.db.missing = {"aqi_readings"}
-    assert harness.run() == 1
-    assert caplog.messages[-1] == "run: edition 1 ok (GDACS stale (fetch failed), its items last-known); alerting for: aqi_readings upsert"
+    assert harness.run() == 0
+    assert _run_line(caplog) == "run: edition 1 ok (GDACS stale (fetch failed), its items last-known); alerting for: aqi_readings upsert"
 
 
 # --- the alert: once GDACS has been stale for 24 h, once per outage -----------------------------------------
@@ -397,13 +402,14 @@ def test_gdacs_alerts_once_when_it_passes_24_hours_and_not_again_until_it_has_an
     codes = [harness.run()]                                    # stale for 18 h
     _hours_pass(harness, 8)
     codes.append(harness.run())                                # 26 h: the first run past 24 h
-    assert caplog.messages[-1] == ("run: edition 2 ok (GDACS stale (fetch failed), its items last-known); "
+    assert _run_line(caplog) == ("run: edition 2 ok (GDACS stale (fetch failed), its items last-known); "
                                    "alerting for: GDACS stale for 26 h (fetch)")
     for _ in range(3):                                         # the rest of the outage
         _hours_pass(harness, 6)
         codes.append(harness.run())
-    assert codes == [0, 1, 0, 0, 0]
-    assert caplog.messages[-1].endswith("no alert: GDACS still stale, 44 h (fetch); alerted when it passed 24 h")
+    assert codes == [0, 0, 0, 0, 0]                            # an ok edition exits 0, the alerting one too
+    assert len(_alerts_made()) == 1                            # one alert for the outage, made by run 2
+    assert _run_line(caplog).endswith("no alert: GDACS still stale, 44 h (fetch); alerted when it passed 24 h")
 
     harness.fetchers["GDACS"] = _fetcher([{"id": "GDACS-FL-1", "started_at": NOW_ISO, "raw": {}}])
     codes = [harness.run()]                                    # it answers: the outage is over
@@ -411,7 +417,8 @@ def test_gdacs_alerts_once_when_it_passes_24_hours_and_not_again_until_it_has_an
     codes.append(harness.run())                                # fails again, stale for no time yet
     _hours_pass(harness, 25)
     codes.append(harness.run())                                # and 24 h on, a new outage alerts again
-    assert codes == [0, 0, 1]
+    assert codes == [0, 0, 0]
+    assert len(_alerts_made()) == 2
 
 
 def test_every_stale_edition_that_does_not_alert_is_in_the_alert_log(harness):
@@ -419,11 +426,12 @@ def test_every_stale_edition_that_does_not_alert_is_in_the_alert_log(harness):
     harness.fetchers["GDACS"] = _gdacs_error()
     harness.run()
     _hours_pass(harness, 8)
-    harness.run()                                              # alerts: notify_failure.py logs that one, not the run
+    harness.run()                                              # alerts: send_alert logs that one (no webhook in tests: failed)
     _hours_pass(harness, 6)
     harness.run()
     assert _alert_lines() == [
         'edition=1 outcome=suppressed delivery="-" reason="edition 1 ok; GDACS stale for 18 h (fetch); alerts at 24 h"',
+        'edition=2 outcome=failed delivery="not configured" reason="edition 2 ok; GDACS stale for 26 h (fetch)"',
         'edition=3 outcome=suppressed delivery="-" reason="edition 3 ok; GDACS still stale, 32 h (fetch); '
         'alerted when it passed 24 h"']
 
@@ -672,10 +680,10 @@ def test_openaq_error_alerts_but_the_edition_is_ok_when_data_gov_in_set_the_air_
     import air
     monkeypatch.setattr(air, "run_air", lambda *a, **k: _air_summary("DATAGOV"))
     harness.fetchers["OpenAQ"] = _fetcher(exc=RuntimeError("500 Server Error"))
-    assert harness.run() == 1
+    assert harness.run() == 0
     run = harness.db.rows("pipeline_runs")[0]
     assert run["status"] == "ok" and run["sources"]["OPENAQ"]["status"] == "error"
-    assert caplog.messages[-1] == "run: edition 1 ok (the desk is complete); alerting for: OpenAQ fetch"
+    assert _run_line(caplog) == "run: edition 1 ok (the desk is complete); alerting for: OpenAQ fetch"
 
 
 def test_a_clean_run_logs_no_closing_failure_line(harness, caplog):
@@ -709,7 +717,7 @@ def test_failing_to_archive_hotspots_alerts_but_the_edition_is_ok(harness, monke
         raise sqlite3.OperationalError("disk I/O error")
 
     monkeypatch.setattr(pipeline.archive, "store_hotspots", broken)
-    assert harness.run() == 1
+    assert harness.run() == 0
     assert harness.db.rows("pipeline_runs")[0]["status"] == "ok"
 
 
@@ -865,6 +873,149 @@ def test_data_gov_in_attempt_lands_in_the_run_record(harness):
     assert row["last_status"] == "error" and row["last_run_id"] == 1
 
 
+# --- an edition that is ok exits 0, always (since 21 Dec 2026) ---------------------------------------------
+# Exit 1 is for an edition that failed: systemd then runs notify_failure.py (OnFailure=), which sends the one
+# "FAILED" alert. An ok edition with something to report (GDACS stale for 24 h, a failed events write, the
+# archive) sends its one alert itself, through the same notify_failure.py, and exits 0.
+
+@pytest.fixture
+def webhook(monkeypatch, tmp_path):
+    """A webhook that answers 200 and keeps what it was sent; no systemctl, no real pipeline.log."""
+    import notify
+    import notify_failure
+    posts = []
+
+    def post(url, json=None, timeout=None):
+        posts.append(json)
+        return SimpleNamespace(status_code=200, raise_for_status=lambda: None)
+
+    def no_systemctl(*a, **k):
+        raise AssertionError("an ok edition's alert must not ask systemd for a unit that has not failed")
+
+    monkeypatch.setattr(notify, "NOTIFY_WEBHOOK_URL", "https://hooks.example.org/secret")
+    monkeypatch.setattr(notify.requests, "post", post)
+    monkeypatch.setattr(notify_failure, "LOG_FILE", str(tmp_path / "pipeline.log"))
+    monkeypatch.setattr(notify_failure.subprocess, "run", no_systemctl)
+    return posts
+
+
+def test_the_24_hour_gdacs_alert_is_sent_by_the_run_and_the_edition_exits_0(harness, webhook):
+    _gdacs_state(harness, answered_h_ago=26, tried_h_ago=26)
+    harness.fetchers["GDACS"] = _gdacs_error()
+    assert harness.run() == 0
+    assert harness.db.rows("pipeline_runs")[0]["status"] == "ok"
+    (post,) = webhook
+    assert "GDACS stale for 26 h (fetch)" in post["subject"] and "edition 1" in post["subject"]
+    assert "FAILED" not in post["subject"] and "FAILED" not in post["body"]
+    assert "secret" not in post["body"]
+    (line,) = _alert_lines()
+    assert line.startswith('edition=1 outcome=sent delivery="HTTP 200" reason="edition 1 ok; ')
+    assert "GDACS stale for 26 h" in line
+
+
+def test_one_gdacs_outage_is_one_alert_and_every_edition_in_it_exits_0(harness, webhook):
+    _gdacs_state(harness, answered_h_ago=18, tried_h_ago=18)
+    harness.fetchers["GDACS"] = _gdacs_error()
+    codes = [harness.run()]                                    # 18 h
+    for _ in range(5):                                         # 26 h: the alert; then the rest of the outage
+        _hours_pass(harness, 8 if len(codes) == 1 else 6)
+        codes.append(harness.run())
+    assert codes == [0] * 6
+    assert [r["status"] for r in harness.db.rows("pipeline_runs")] == ["ok"] * 6
+    assert len(webhook) == 1 and "GDACS stale for 26 h" in webhook[0]["subject"]
+    assert [l.split()[1] for l in _alert_lines()].count("outcome=sent") == 1
+
+    harness.fetchers["GDACS"] = _fetcher([{"id": "GDACS-FL-1", "started_at": NOW_ISO, "raw": {}}])
+    assert harness.run() == 0                                  # it answers: the outage is over
+    harness.fetchers["GDACS"] = _gdacs_error()
+    assert harness.run() == 0
+    _hours_pass(harness, 25)
+    assert harness.run() == 0                                  # a new outage, 24 h on: one more
+    assert len(webhook) == 2
+
+
+@pytest.mark.parametrize("what, reason", [
+    ({"missing": {"events"}}, "events upsert"),
+    ({"missing": {"aqi_readings"}}, "aqi_readings upsert"),
+])
+def test_a_failed_write_that_leaves_the_edition_ok_sends_its_alert_and_exits_0(harness, webhook, what, reason):
+    harness.db.missing = what["missing"]
+    assert harness.run() == 0
+    assert harness.db.rows("pipeline_runs")[0]["status"] == "ok"
+    (post,) = webhook
+    assert reason in post["subject"] and "edition 1" in post["subject"] and "FAILED" not in post["subject"]
+
+
+def test_a_local_archive_failure_sends_its_alert_and_exits_0(harness, webhook, monkeypatch):
+    monkeypatch.setattr(pipeline.archive, "run", lambda: 1)
+    assert harness.run() == 0
+    (post,) = webhook
+    assert "local archive" in post["subject"]
+
+
+def test_everything_an_ok_edition_alerts_for_is_one_message(harness, webhook):
+    _gdacs_state(harness, answered_h_ago=30, tried_h_ago=30)
+    harness.fetchers["GDACS"] = _gdacs_error()
+    harness.db.missing = {"aqi_readings"}
+    assert harness.run() == 0
+    (post,) = webhook
+    assert "aqi_readings upsert" in post["subject"] and "GDACS stale for 30 h" in post["subject"]
+
+
+def test_a_failed_edition_exits_1_and_leaves_its_one_alert_to_the_onfailure_hook(harness, webhook, caplog):
+    # notify_failure.py sends that one when systemd sees the exit; the run sending its own would be two emails.
+    _gdacs_state(harness, answered_h_ago=30, tried_h_ago=30)
+    harness.fetchers["GDACS"] = _gdacs_error()
+    harness.fetchers["USGS"] = _fetcher(exc=RuntimeError("500 Server Error"))
+    assert harness.run() == 1
+    assert harness.db.rows("pipeline_runs")[0]["status"] == "failed"
+    assert webhook == []
+    assert _run_line(caplog) == "run: edition 1 failed (desk sources failed: USGS); also GDACS stale for 30 h (fetch)"
+
+
+def test_a_failed_run_record_exits_1_and_sends_nothing_itself(harness, webhook, monkeypatch):
+    monkeypatch.setattr(pipeline.runs, "finish_run", lambda *a, **k: 1 / 0)
+    assert harness.run() == 1
+    assert webhook == []
+
+
+def test_a_clean_stale_edition_before_24_hours_sends_nothing_and_exits_0(harness, webhook):
+    _gdacs_state(harness, answered_h_ago=6, tried_h_ago=6)
+    harness.fetchers["GDACS"] = _gdacs_error()
+    assert harness.run() == 0
+    assert webhook == []
+
+
+def test_a_dry_run_exits_0_and_sends_and_logs_nothing(harness, webhook, caplog):
+    _gdacs_state(harness, answered_h_ago=30, tried_h_ago=30)
+    harness.fetchers["GDACS"] = _gdacs_error()
+    assert harness.run(dry_run=True) == 0
+    assert webhook == [] and _alert_lines() == []
+    assert _run_line(caplog).startswith("run: dry run ok (GDACS stale")
+
+
+def test_an_alert_the_webhook_refuses_is_logged_as_failed_and_the_edition_still_exits_0(harness, monkeypatch):
+    import notify
+    monkeypatch.setattr(notify, "NOTIFY_WEBHOOK_URL", "https://hooks.example.org/secret")
+
+    def refused(*a, **k):
+        raise requests.exceptions.ConnectionError("https://hooks.example.org/secret unreachable")
+
+    monkeypatch.setattr(notify.requests, "post", refused)
+    _gdacs_state(harness, answered_h_ago=30, tried_h_ago=30)
+    harness.fetchers["GDACS"] = _gdacs_error()
+    assert harness.run() == 0
+    (line,) = _alert_lines()
+    assert 'outcome=failed delivery="ConnectionError"' in line and "secret" not in line
+
+
+def test_an_alert_that_raises_never_changes_the_exit_code(harness, monkeypatch):
+    import notify_failure
+    monkeypatch.setattr(notify_failure, "alert_ok_edition", lambda *a, **k: 1 / 0)
+    harness.db.missing = {"aqi_readings"}
+    assert harness.run() == 0
+
+
 # --- missed-edition alert ----------------------------------------------------------------
 
 def _alerts(monkeypatch):
@@ -897,6 +1048,11 @@ def test_a_failing_missed_slot_check_never_stops_the_run(harness, monkeypatch):
 
 
 # --- the alert audit trail (alert_log.py, since 18 Dec 2026) -------------------------------
+
+def _alerts_made():
+    """The alerts.log lines of alerts that were made (sent or failed), not the decisions not to alert."""
+    return [line for line in _alert_lines() if " outcome=suppressed " not in line]
+
 
 def _alert_lines():
     import alert_log

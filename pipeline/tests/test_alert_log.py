@@ -165,3 +165,36 @@ def test_notify_failure_logs_the_alert_it_sends(monkeypatch, tmp_path):
     assert len(_lines()) == 1
     assert _after_time(_lines()[0]) == ('edition=176 outcome=sent delivery="HTTP 200" '
                                         'reason="edition 176 failed (desk sources failed: USGS)"')
+
+
+def test_an_ok_editions_alert_names_the_edition_and_every_reason_and_logs_one_line(monkeypatch, tmp_path):
+    log = tmp_path / "pipeline.log"
+    log.write_text("2026-12-21T14:41:02 ERROR __main__: run: edition 186 ok (GDACS stale), alerting for: GDACS stale for 26 h\n")
+    monkeypatch.setattr(notify_failure, "LOG_FILE", str(log))
+
+    def no_systemctl(*a, **k):
+        raise AssertionError("the unit has not failed: no systemctl")
+
+    monkeypatch.setattr(notify_failure.subprocess, "run", no_systemctl)
+    sent = []
+    _post(monkeypatch, Answer(200))
+    monkeypatch.setattr(notify.requests, "post",
+                        lambda url, json=None, timeout=None: sent.append({"json": json}) or Answer(200))
+    assert notify_failure.alert_ok_edition(186, ["GDACS stale for 26 h (floods/cyclones)", "local archive"]) is True
+    (payload,) = [call["json"] for call in sent]
+    assert payload["subject"] == ("Sentinel pipeline alert: edition 186 ok, "
+                                  "GDACS stale for 26 h (floods/cyclones); local archive")
+    assert "FAILED" not in payload["subject"] + payload["body"]
+    assert "- GDACS stale for 26 h (floods/cyclones)\n- local archive\n" in payload["body"]
+    assert "alerting for: GDACS stale for 26 h" in payload["body"]          # the run's last line, from pipeline.log
+    assert SECRET_URL not in payload["body"]
+    (line,) = _lines()
+    assert _after_time(line) == ('edition=186 outcome=sent delivery="HTTP 200" '
+                                 'reason="edition 186 ok; GDACS stale for 26 h (floods/cyclones); local archive"')
+
+
+def test_an_ok_editions_alert_the_webhook_refuses_is_logged_failed(monkeypatch, tmp_path):
+    monkeypatch.setattr(notify_failure, "LOG_FILE", str(tmp_path / "missing.log"))
+    _post(monkeypatch, Answer(500))
+    assert notify_failure.alert_ok_edition(7, ["events upsert"]) is False
+    assert 'outcome=failed delivery="HTTP 500"' in _lines()[0]
