@@ -52,6 +52,7 @@ which no longer does).
 | GDACS queries independent: the wildfire query runs even when floods/cyclones failed, and its alerts are kept (`fetchers.PartialFetch`; the fire desk reads `wildfires_ok`, not GDACS's status); `parts` for every query, failed ones included (status, error, retried); the HTTP-error retry waits 60 s (`config.GDACS_HTTP_RETRY_WAIT_S`, was 10 s). Edition status rules unchanged | 29 Nov | Offline tests, failing on the old code (the wildfire query never asked, no parts in the record, the fire desk dropping the alerts, a 10 s wait); dry run. A dry run with the floods/cyclones request forced to answer 400 waited 60 s, retried, ran wildfires (164 features, 14 India alerts kept) and would have recorded both queries' parts, the edition failed without an alert. Live check: the next floods/cyclones failure's `parts` |
 | GDACS goes stale, not failed (`runs.STALE_ON_FAILURE`): the edition stays ok, items stay last-known, nothing closes or drops (`desk.gdacs_floods_cyclones_ok`, `wildfires_ok`); one retry layer (the shared layer's off, the 60 s retry gone) and one late retry after the other fetchers, 180 s floor (`_retry_failed_gdacs`); alert once GDACS has been stale for 24 h (`_gdacs_staleness`, `config.GDACS_STALE_ALERT_AFTER_H`); `parts.<query>.attempt` and `first_try` replace `retried`. Replaces the 29 Nov rule above (*Decisions (21 Dec 2026)*) | 21 Dec | Offline tests (43 fail on the old code: the stale edition, nothing closing over four stale editions, no stacked retries, the late retry, the 24 h alert and no repeat alerts). Three dry runs on real data on 21 Dec, an open cyclone seeded in memory: *normal* (both queries answered in 8 s; nothing stale; the seeded cyclone, absent from GDACS's list, closed as before; exit 0, 406 s), *both queries forced to answer GDACS's own pool-timeout 400* (edition would be ok, `GDACS stale (floods/cyclones, wildfires failed), its items last-known`; retry at +183 s, failed again; the seeded cyclone stayed open at Level 3, last-known, `changes: none`; fire items kept; exit 1 and an alert, since GDACS's last good fetch, 19 Dec 15:03 UTC, is 30 h old; 472 s) and *first try forced to fail* (the retry at +182 s read the real GDACS, 13 and 124 features, `late retry ...: answered`; exit 0; 442 s). The runs are dominated by the air stage's OpenAQ fallback this evening (data.gov.in had 3 cities; about 5 min); a forced failure costs about a minute more than a normal run (the 180 s floor; the failures were instant), a real pool-timeout 400 arrives 40-74 s into the request (not instantly as forced here), so a real failure costs about 1.5-2.5 min per try, the retry's wait overlapping the USGS and OpenAQ fetches, and a GDACS that hangs costs at most 4 requests of 90 s (6 min), where the stacked retries ran up to ~9-12 min (estimates from the timeouts, not measured). Live check: the first edition after the merge (the 14:30 IST one) |
 | An edition that is ok exits 0, always; an ok edition's alert is sent by the run (`notify_failure.alert_ok_edition`, one message, same channel and `alerts.log`), exit 1 and the OnFailure alert only for a failed edition (*Decisions (21 Dec 2026)*, point 7) | 21 Dec | Offline tests (20 fail on the old code: an ok edition from a GDACS outage past 24 h, a failed `events` / `aqi_readings` write, the archive, a dry run, the one-alert-per-outage count, a refused webhook; 3 guard that a failed edition still exits 1 and sends no second message). Dry run on real data on 21 Dec with both GDACS queries forced to GDACS's own 400 and an open cyclone seeded in memory: `run: dry run ok (GDACS stale (floods/cyclones, wildfires failed), its items last-known); alerting for: GDACS stale for 30 h`, **exit 0** (it was 1 before), nothing sent, nothing in `alerts.log`; 470 s. The alert's text and the send are tested offline with a fake webhook, not sent for real. Live check: the 14:30 IST edition |
+| Fire quiet clock counts only assessed days (`figures.quiet_days`); each assessed day's night-pass count and the one 16 days earlier recorded in `pipeline_runs.sources.FIRMS.night_pass`, read by no rule (*Decisions (22 Dec 2026)*) | 22 Dec | Offline tests (the gap test fails on the old code); close times of the three open items unchanged |
 | Only Orange and Red GDACS wildfire alerts lift a fire state to Level 3 (`fire.gdacs_wildfire_alert_levels`); Green alerts are dropped | 15 Nov | Dry run: Madhya Pradesh (Level 3 since edition 59 on Green alerts, 0.88× norm) de-escalates to Level 1. Live check: pending |
 
 ## The problem
@@ -319,8 +320,8 @@ affect current output); all thresholds in **one** config file, `pipeline/severit
    the ratio counts, so a 0.3-fires/day state doesn't read 10× on a 3-fire day; GDACS WF
    alert in the state → Level 3 "forest fire"; high-FRP cluster near a populated place
    (GeoNames, `data/india_places.csv`) → Level 4; FIRMS-derived levels capped at
-   `fire.calibration_cap` (decision 21 Oct). Closes after `close_after_hours` of complete
-   days below Level 2. No migration (uses `desk_items` / `desk_item_snapshots`).
+   `fire.calibration_cap` (decision 21 Oct). Closes after `close_after_hours` of complete,
+   assessed days below Level 2 (*Decisions (22 Dec 2026)*). No migration (uses `desk_items` / `desk_item_snapshots`).
 7. **Quiet-day support** (`watch.py`, migration 005): watching list, `category_status`, daily
    max level (IST day) for the 14-day strip, days since last Level 3+.
    - **Watching** (`desk_watch`, one row per subject): each stage measures its subjects against
@@ -565,6 +566,43 @@ open flood or cyclone is only as old as its last good fetch.
    send and log nothing (their last line still says `alerting for`). If the webhook is down,
    the alert is lost, `failed` in `alerts.log`, as the OnFailure one was.
 
+## Decisions (22 Dec 2026): the quiet clock counts assessed days
+
+**What happened.** Edition 186 (21 Dec, 14:30 IST) got no FIRMS hotspots at all. NOAA-20 had
+sent nothing for 20 Dec until between 09:00 and 15:00 UTC on 21 Dec. The empty run was
+handled as missing data, not as zero fires: the fire stage was skipped (no `fire_events` or
+`fire_day_points` row written or deleted), no day was assessed, and Bihar, Andhra Pradesh and
+Gujarat stayed last-known with their levels and quiet clocks unchanged. Edition 187 got 20
+and 21 Dec together and assessed 20 Dec.
+
+Checking that exposed a gap in the clock. `quiet_hours` counted calendar days from
+`figures.quiet_since`, so a day that no run ever assessed would still have counted towards
+`close_after_hours`. It never happened: every day from 17 to 20 Dec was assessed.
+
+1. **Only assessed days count.** `figures.quiet_days` lists each complete day a run assessed
+   the item below the open level (several runs assess one day; it is listed once).
+   `quiet_hours` is 24 h for each. A day FIRMS was empty, failed or incomplete is not
+   listed: it neither counts nor restarts the count. Back at the open level clears the list.
+   `quiet_since` is still the first of them.
+2. **Items already on the clock** (no `quiet_days`) start from every day between
+   `quiet_since` and the last assessed day (`figures.day`). For the three open on 22 Dec that
+   matched their snapshots day for day, and their close times did not move: Gujarat assessing
+   21 Dec, Andhra Pradesh 22 Dec, Bihar 24 Dec, if those days are complete and the state
+   stays below Level 2.
+3. **Night-pass counts, recorded only.** `pipeline_runs.sources.FIRMS.night_pass` = `{day,
+   from_hour_utc, hotspots, same_track_day, same_track_hotspots}` on every run that assessed
+   a day: the day's raw hotspots from `night_pass_from_hour_utc` (all confidences, before the
+   mask, as the completeness rule sees them), and the same count 16 days earlier from the
+   local archive (null when it holds nothing for that day). No rule reads it. The rule checks
+   that the night pass spans 60 minutes, not how much is in it; these counts are to judge
+   later whether a count check is worth adding.
+4. **NOAA-20 has low days by its orbit.** Its tracks repeat every 16 days, and 20 Dec's
+   track reads low: fire events (day before in brackets) 315 (701) on 20 Dec, 408 (694) on
+   4 Dec, 811 (1,102) on 18 Nov, 278 (285) on 2 Nov; Bihar 36 (171), 65 (140), 15 (51). The
+   likely cause is viewing angle (inferred from the pass times, not from orbit data). So a
+   night-pass count has to be compared with the same track, not with the day before. 20 Dec's
+   night pass was low even so: 258 raw hotspots against 449 on 4 Dec.
+
 ## Follow-ups (not scheduled)
 First listed 21 Oct 2026, when the spec was completed; reviewed 30 Oct 2026.
 
@@ -633,6 +671,10 @@ First listed 21 Oct 2026, when the spec was completed; reviewed 30 Oct 2026.
   *Where things stand*.
 - **A three-orbit night with its main orbit missing** still counts as complete (*Decisions
   (29 Oct 2026): complete fire days*, 4). Not seen so far.
+- **A night-pass count check?** The counts are recorded from 22 Dec 2026 (*Decisions (22 Dec
+  2026)*, 3). Decide once there are enough of them, comparing each day with its own track.
+- **The replay tool's close-line comparison** (`tools/replay_fire_levels.py`, `simulate`) still
+  counts calendar days. Over an archive with every day it gives the same result.
 
 ### Done
 - **GDACS's HTTP 400s and the 60 s retry: decided on 21 Dec 2026 (it was due about 25 Dec).**
