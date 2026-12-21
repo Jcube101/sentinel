@@ -11,6 +11,7 @@ Safe to run multiple times — uses INSERT OR REPLACE.
 FIRMS hotspots no longer go to Supabase (29 Oct 2026): pipeline.py hands each
 run's fetch to store_hotspots(), which writes them to the same events table
 here, for the NRT vs SP fire-count calibration (docs/severity-pipeline.md).
+night_hotspots() reads them back, for the run record's night-pass counts.
 """
 
 import json
@@ -18,7 +19,8 @@ import logging
 import os
 import sqlite3
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 
 from supabase import Client, create_client
 
@@ -124,6 +126,23 @@ def store_hotspots(rows: list[dict]) -> int:
         return _upsert_sqlite(conn, "events", rows, _EVENTS_JSON_COLS)
     finally:
         conn.close()
+
+
+def night_hotspots(day: date, from_hour_utc: int) -> int | None:
+    """FIRMS hotspots stored for a UTC day and acquired at or after from_hour_utc. None when
+    the archive holds no hotspot of that day at all: unknown, not zero. Read-only."""
+    if not os.path.exists(DB_PATH):
+        return None
+    start, end = day.isoformat(), (day + timedelta(days=1)).isoformat()
+    conn = sqlite3.connect(f"{Path(DB_PATH).as_uri()}?mode=ro", uri=True)
+    try:
+        total, night = conn.execute(
+            "SELECT COUNT(*), SUM(started_at >= ?) FROM events "
+            "WHERE source = 'FIRMS' AND started_at >= ? AND started_at < ?",
+            (f"{start}T{from_hour_utc:02d}", start, end)).fetchone()
+    finally:
+        conn.close()
+    return night if total else None
 
 
 def run() -> int:

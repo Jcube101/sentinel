@@ -527,6 +527,11 @@ writes the field; older rows have it null or missing, so keep the fallbacks for 
     `peak_wind_kmh`; crossed the coast = `landfall` not null, with the state from
     `landfall.state`. Otherwise use a plain closing line.
 
+- **Quiet days** (22 Dec 2026): on a fire item below Level 2, `figures.quiet_days`: the
+  complete days a run assessed it there (ISO dates, oldest first), and `quiet_since` is the
+  first. The item closes on the number of these days, so a day FIRMS never delivered is not
+  in the list. Null on items at Level 2 or above and on earlier editions.
+
 ### Used by the frontend (29 Oct 2026)
 
 - **P1:** `SNAPSHOT_SELECT` reads the snapshot's `title`, `place_name`, `latitude`,
@@ -575,6 +580,10 @@ reliability, the cyclone reopen path).
   (`figures.track`); the map draws only the storm's position.
 - **The map's activity-grid and vs-norm modes** (step 6): they need a simplified state
   outline file in `frontend/public`, credited.
+- **A closed fire state's "for N days"** (`copy.ts`, `quietDays`) counts calendar days from
+  `quiet_since` to `day`. Since 22 Dec 2026 the pipeline counts only assessed days, so after
+  a day FIRMS never delivered the line says one day more than the rule counted. Use
+  `figures.quiet_days.length` when it is there.
 - **District names on the fire dots:** `fire_day_points` keeps each point's state, not its
   district, so the dots' tooltips name the state only. Left off for now (Job, 29 Oct).
 - **Not yet seen live:**

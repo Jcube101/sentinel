@@ -839,6 +839,59 @@ def test_fire_stage_rows_reach_the_fire_desk(harness, monkeypatch):
     assert seen == {"rows": ["fire event"], "run_id": 1}
 
 
+def _assessed_fire_desk(monkeypatch, day="2026-10-20", same_track_day="2026-10-04"):
+    """The fire desk stubbed as having assessed day, as run_fire_desk reports it."""
+    import fire_desk
+    monkeypatch.setattr(fire_desk, "run_fire_desk", lambda *a, **k: {
+        "day": day, "source_good": True, "note": None, "assessed": 0, "open": [], "max_level": None,
+        "changes": {}, "top_ratios": [], "unmatched_alerts": 0,
+        "night_pass": {"day": day, "from_hour_utc": 14, "hotspots": 7,
+                       "same_track_day": same_track_day, "same_track_hotspots": None}})
+
+
+def _night_pass(harness):
+    return harness.db.rows("pipeline_runs")[0]["sources"]["FIRMS"]["night_pass"]
+
+
+def test_night_pass_counts_reach_the_run_record(harness, monkeypatch, caplog):
+    caplog.set_level("INFO")
+    _assessed_fire_desk(monkeypatch)
+    at = lambda i, when: {"id": f"old-{i}", "source": "FIRMS", "started_at": f"{when}:00+00:00"}
+    pipeline.archive.store_hotspots([
+        at(1, "2026-10-04T08:00"), at(2, "2026-10-04T14:00"), at(3, "2026-10-04T20:30"),
+        at(4, "2026-10-03T20:00"), at(5, "2026-10-05T19:00"),            # the days either side
+        {"id": "x", "source": "USGS", "started_at": "2026-10-04T20:00:00+00:00"}])
+    assert harness.run() == 0
+    assert _night_pass(harness) == {"day": "2026-10-20", "from_hour_utc": 14, "hotspots": 7,
+                                    "same_track_day": "2026-10-04", "same_track_hotspots": 2}
+    assert "fire desk: night pass on 2026-10-20: 7 hotspots; same NOAA-20 tracks on 2026-10-04: 2" in caplog.messages
+
+
+@pytest.mark.parametrize("stored", [[], [{"id": "old", "source": "FIRMS", "started_at": "2026-10-03T20:00:00+00:00"}]])
+def test_a_day_the_archive_does_not_hold_is_unknown_not_zero(harness, monkeypatch, stored):
+    _assessed_fire_desk(monkeypatch)
+    pipeline.archive.store_hotspots(stored)
+    assert harness.run() == 0
+    assert _night_pass(harness)["same_track_hotspots"] is None
+
+
+def test_a_day_pass_only_archive_day_counts_no_night_hotspots(harness, monkeypatch):
+    _assessed_fire_desk(monkeypatch)
+    pipeline.archive.store_hotspots([{"id": "old", "source": "FIRMS", "started_at": "2026-10-04T08:00:00+00:00"}])
+    assert harness.run() == 0
+    assert _night_pass(harness)["same_track_hotspots"] == 0
+
+
+def test_an_unreadable_archive_never_fails_the_run(harness, monkeypatch, caplog):
+    _assessed_fire_desk(monkeypatch)
+    monkeypatch.setattr(pipeline.archive, "night_hotspots",
+                        lambda *a: (_ for _ in ()).throw(sqlite3.DatabaseError("disk image is malformed")))
+    assert harness.run() == 0
+    assert harness.db.rows("pipeline_runs")[0]["status"] == "ok"
+    assert _night_pass(harness)["same_track_hotspots"] is None
+    assert any("could not read 2026-10-04 from the local archive" in m for m in caplog.messages)
+
+
 def test_quiet_stage_writes_status_and_watch_rows(harness):
     harness.fetchers["USGS"] = _fetcher([_quake_row()])
     assert harness.run() == 0

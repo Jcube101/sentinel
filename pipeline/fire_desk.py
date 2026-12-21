@@ -27,10 +27,15 @@ Step 6 of docs/severity-pipeline.md. Each run:
   4. Reconcile with the stored fire:<state> items: open at
      lifecycle.open_min_level, escalate or de-escalate, close only after
      close_after_hours of complete days below the open level (no fire
-     events counts as below). If FIRMS failed, or yesterday isn't complete,
-     open items stay last-known. An open item whose stored level was set on
-     an incomplete day (editions 26-27, before the rule) goes back to its
-     last snapshot from a complete day first.
+     events counts as below). Only days a run assessed are counted
+     (figures.quiet_days): a day FIRMS was empty, failed or incomplete
+     neither counts nor restarts the count. If FIRMS failed, or yesterday
+     isn't complete, open items stay last-known. An open item whose stored
+     level was set on an incomplete day (editions 26-27, before the rule)
+     goes back to its last snapshot from a complete day first.
+
+Each assessed day's night-pass hotspot count goes into the run record
+(night_pass_record), to judge later whether completeness should check it.
 
 Thresholds: severity.toml [fire]. Places: data/india_places.csv (GeoNames).
 """
@@ -52,6 +57,7 @@ CATEGORY = "fire"
 SOURCE = "FIRMS"
 PRODUCT = "VIIRS NOAA-20 NRT"
 PLACES_PATH = fire.DATA_DIR / "india_places.csv"
+NOAA20_REPEAT_DAYS = 16   # NOAA-20 flies the same ground tracks every 16 days
 
 
 def item_id(state: str) -> str:
@@ -72,6 +78,28 @@ def _day_text(d: date) -> str:
 
 # --- complete days ---------------------------------------------------------------------
 
+def _acquired(rows: list[dict], day: date, cfg: dict) -> tuple[list[datetime], list[datetime]]:
+    """(the times of every hotspot acquired on day, those of its night pass), from the raw
+    rows: every confidence, before the static mask."""
+    start = datetime.combine(day, time(0), tzinfo=timezone.utc)
+    night_from = start + timedelta(hours=cfg["fire"]["complete_day"]["night_pass_from_hour_utc"])
+    on_day = [t for r in rows if (t := desk._dt(r.get("started_at"))) and start <= t < start + timedelta(days=1)]
+    return on_day, [t for t in on_day if t >= night_from]
+
+
+def night_pass_record(rows: list[dict], day: date, cfg: dict) -> dict:
+    """An assessed day's night-pass count, for pipeline_runs.sources.FIRMS.night_pass.
+    Observation only: no rule reads it. same_track_hotspots, the count for the day NOAA-20
+    last flew the same tracks, is filled in by pipeline.py from the local archive."""
+    return {
+        "day": day.isoformat(),
+        "from_hour_utc": cfg["fire"]["complete_day"]["night_pass_from_hour_utc"],
+        "hotspots": len(_acquired(rows, day, cfg)[1]),
+        "same_track_day": (day - timedelta(days=NOAA20_REPEAT_DAYS)).isoformat(),
+        "same_track_hotspots": None,
+    }
+
+
 def night_pass_missing(rows: list[dict], day: date, cfg: dict) -> str | None:
     """Why this run's FIRMS rows don't hold all of day yet, or None if they do.
 
@@ -81,10 +109,7 @@ def night_pass_missing(rows: list[dict], day: date, cfg: dict) -> str | None:
     27 Oct's last orbit and 28 Oct's day pass, but not 27 Oct's main orbit.
     """
     c = cfg["fire"]["complete_day"]
-    start = datetime.combine(day, time(0), tzinfo=timezone.utc)
-    night_from = start + timedelta(hours=c["night_pass_from_hour_utc"])
-    on_day = [t for r in rows if (t := desk._dt(r.get("started_at"))) and start <= t < start + timedelta(days=1)]
-    night = [t for t in on_day if t >= night_from]
+    on_day, night = _acquired(rows, day, cfg)
     data_to = f"data to {max(on_day).astimezone(timezone.utc):%H:%M} UTC" if on_day else "no data"
     if not night:
         return f"{_day_text(day)} incomplete in FIRMS ({data_to}, no night pass yet)"
@@ -327,6 +352,7 @@ def state_candidate(state: str, events: list[dict], today_events: list[dict], no
             "gdacs_level": gdacs_level,
             "gdacs_checked": gdacs_checked,
             "quiet_since": None,
+            "quiet_days": None,
             "data_to": data_to.isoformat() if data_to else None,
             "product": PRODUCT,
             "today": {
@@ -343,22 +369,35 @@ def state_candidate(state: str, events: list[dict], today_events: list[dict], no
 # --- lifecycle --------------------------------------------------------------------------
 
 def start_quiet_clock(candidates: list[desk.Candidate], existing: dict[str, dict], day: date, cfg: dict) -> None:
-    """figures.quiet_since: the first complete day an open item spent below
-    the open level, carried over from the stored item."""
+    """For an open item below the open level: figures.quiet_days, every complete day a run
+    has assessed it there, this one included (several runs assess one day: it is listed
+    once), and figures.quiet_since, the first of them. A day no run assessed is not listed."""
     open_min = cfg["fire"]["lifecycle"]["open_min_level"]
     for c in candidates:
         old = existing.get(c.id)
         if c.level >= open_min or old is None or old["status"] != "open":
             continue
-        c.figures["quiet_since"] = (old.get("figures") or {}).get("quiet_since") or day.isoformat()
+        days = sorted({*_quiet_days(old.get("figures") or {}), day.isoformat()})
+        c.figures["quiet_since"], c.figures["quiet_days"] = days[0], days
+
+
+def _quiet_days(figures: dict) -> list[str]:
+    """The quiet days a stored item has counted. An item stored before figures.quiet_days
+    (22 Dec 2026) has only quiet_since and the last day it was assessed (figures.day):
+    every day from one to the other counts, as it did then."""
+    if figures.get("quiet_days"):
+        return figures["quiet_days"]
+    if not figures.get("quiet_since"):
+        return []
+    first = date.fromisoformat(figures["quiet_since"])
+    last = date.fromisoformat(figures.get("day") or figures["quiet_since"])
+    return [(first + timedelta(days=n)).isoformat() for n in range((last - first).days + 1)]
 
 
 def quiet_hours(candidate: desk.Candidate, day: date) -> int:
-    """Hours of complete days the item has been below the open level, up to and including day."""
-    since = candidate.figures.get("quiet_since")
-    if not since:
-        return 0
-    return ((day - date.fromisoformat(since)).days + 1) * 24
+    """Hours of complete, assessed days the item has been below the open level, up to and
+    including day: 24 for each day in figures.quiet_days."""
+    return 24 * sum(d <= day.isoformat() for d in candidate.figures.get("quiet_days") or [])
 
 
 def build_candidates(day_rows: list[dict], today_rows: list[dict], alerts: dict[str, list[dict]],
@@ -529,6 +568,7 @@ def run_fire_desk(supabase, run_id: int | None, results: dict, now: datetime, *,
         "day": day.isoformat() if note is None else None,   # the day this run's levels come from
         "source_good": note is None,
         "note": note,
+        "night_pass": night_pass_record(firms.rows, day, cfg) if note is None else None,
         "restored": restored,
         "assessed": len(candidates),
         "open": [f"{i['place_name']} L{i['severity_level']}" + (" capped" if (i.get("figures") or {}).get("capped") else "")

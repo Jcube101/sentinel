@@ -633,3 +633,36 @@ and only a failed edition exits 1. The cost is that the alert path now runs insi
 pipeline, so it must never raise into it: a failed send is logged and the edition stays ok.
 When a status and a notification are one signal, the first time they need to differ is the
 time to split them.
+
+---
+
+## Missing Days Are Not Quiet Days
+
+On 21 Dec FIRMS answered one run with no hotspots at all (edition 186): NOAA-20 had sent
+nothing for the day before. The desk handled it as missing data. It assessed no day, wrote
+and deleted nothing in `fire_events`, and kept the three open fire items last-known with
+their levels and quiet clocks as they were.
+
+The clock itself was less careful. It stored the first quiet day and counted the calendar
+from there, so a day that never arrived would have counted as quiet and could have closed an
+item. Its docstring already said "complete days". It now stores the list of days a run
+assessed and counts those. When a rule waits for N days of evidence, count the days you
+have evidence for, not the dates that have gone by.
+
+The list has to hold dates, not a counter: three editions a day assess the same day.
+
+---
+
+## NOAA-20 Has Low Days Built In
+
+20 Dec looked like a partial day: 315 fire events in India against 701 the day before, and
+Bihar at 36 against 171, just after a feed outage. It mostly wasn't. NOAA-20 flies the same
+ground tracks every 16 days, and on 4 Dec, the same tracks, there were 408 events against
+694 the day before (Bihar 65 against 140), with no outage. The likely cause is viewing
+angle. A drop on such a day can lower a state's level with nothing changed on the ground.
+
+So compare a suspicious day with the same track 16 days earlier, not with yesterday. 20 Dec's
+night pass stayed low even by that measure (258 raw hotspots against 449), and whether part
+of it never arrived is still unknown. Each assessed day's night-pass count and its 16-day
+counterpart are now kept in the run record, to judge later whether the completeness rule
+should check them.

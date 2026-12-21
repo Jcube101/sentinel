@@ -3,7 +3,7 @@ import logging
 import os
 import sys
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from logging.handlers import RotatingFileHandler
 
 import requests
@@ -451,6 +451,23 @@ def _alert_missed_slots(supabase, run_id: int, started_at: datetime) -> None:
         logger.error("runs: could not check for missed slots — %s", exc)
 
 
+def _record_night_pass(night: dict, sources_summary: dict | None, prefix: str) -> None:
+    """Observation only, never a reason to fail or alert: the assessed day's night-pass
+    hotspot count, with the count 16 days earlier (the same NOAA-20 tracks) from the local
+    archive, into pipeline_runs.sources.FIRMS.night_pass."""
+    try:
+        night["same_track_hotspots"] = archive.night_hotspots(
+            date.fromisoformat(night["same_track_day"]), night["from_hour_utc"])
+    except Exception as exc:
+        logger.warning("%sfire desk: could not read %s from the local archive — %s",
+                       prefix, night["same_track_day"], exc)
+    if sources_summary and "FIRMS" in sources_summary:
+        sources_summary["FIRMS"]["night_pass"] = night
+    logger.info("%sfire desk: night pass on %s: %d hotspots; same NOAA-20 tracks on %s: %s",
+                prefix, night["day"], night["hotspots"], night["same_track_day"],
+                "not known" if night["same_track_hotspots"] is None else night["same_track_hotspots"])
+
+
 def run(dry_run: bool = False):
     start = time.monotonic()
     started_at = datetime.now(tz=timezone.utc)
@@ -611,6 +628,10 @@ def run(dry_run: bool = False):
         except Exception as exc:
             logger.error("fire desk: failed — %s", exc)
             runs_ok = False
+
+    night = (stages["fire_desk"] or {}).get("night_pass")
+    if night:
+        _record_night_pass(night, sources_summary, "dry-run: " if dry_run else "")
 
     # --- Severity desk: levels, open/close rules, per-run snapshots (desk.py) ---
     if dry_run or run_id is not None:

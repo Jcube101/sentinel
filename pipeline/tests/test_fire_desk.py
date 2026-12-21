@@ -342,10 +342,71 @@ def test_back_above_level_2_resets_the_quiet_clock():
     now, day = _day(2)
     _run(db, _events(16, day=day), now=now, run_id=7)
     assert _item(db)["figures"]["quiet_since"] is None and _snap(db, 7)["change"] == "escalated"
+    assert _item(db)["figures"]["quiet_days"] is None
     now, day = _day(3)
     _run(db, _events(4, day=day), now=now, run_id=8)
     item = _item(db)
     assert item["status"] == "open" and item["figures"]["quiet_since"] == "2026-10-23"
+
+
+def _quiet_run(db, n, *, hours=0, **results_kw):
+    """A run n days after NOW with no fire events on its complete day."""
+    now, _ = _day(n)
+    return _run(db, [], now=now + timedelta(hours=hours), run_id=100 * n + hours, **results_kw)
+
+
+@pytest.mark.parametrize("unassessed", [
+    {"firms_status": "empty"},          # FIRMS answered with no hotspots at all (edition 186)
+    {"firms_status": "error"},          # the fetch failed
+    {"day_data": False},                # nothing for that day
+    {"times": ("08:05",)},              # no night pass: incomplete
+])
+def test_a_day_no_run_assessed_does_not_count_towards_closing(unassessed):
+    db = FakeSupabase()
+    _run(db, _events(15), run_id=5)                  # 20 Oct: opens
+    _quiet_run(db, 1)                                # 21 Oct: quiet day 1
+    _quiet_run(db, 2)                                # 22 Oct: 2
+    _quiet_run(db, 3, **unassessed)                  # 23 Oct: never assessed
+    assert _item(db)["last_known"] is True
+    _quiet_run(db, 4)                                # 24 Oct: 3
+    _quiet_run(db, 5)                                # 25 Oct: 4 assessed, though 120 h after 21 Oct began
+    item = _item(db)
+    assert item["status"] == "open"
+    assert item["figures"]["quiet_since"] == "2026-10-21"
+    assert item["figures"]["quiet_days"] == ["2026-10-21", "2026-10-22", "2026-10-24", "2026-10-25"]
+    _quiet_run(db, 6)                                # 26 Oct: the fifth assessed quiet day
+    assert _item(db)["status"] == "closed"
+
+
+def test_a_day_assessed_by_several_runs_counts_once():
+    db = FakeSupabase()
+    _run(db, _events(15), run_id=5)
+    for n in (1, 2, 3, 4):
+        for hours in (0, 6, 12):                     # 09:00, 15:00 and 21:00 UTC
+            _quiet_run(db, n, hours=hours)
+    item = _item(db)
+    assert item["status"] == "open"
+    assert item["figures"]["quiet_days"] == ["2026-10-21", "2026-10-22", "2026-10-23", "2026-10-24"]
+
+
+def test_an_item_stored_before_quiet_days_closes_when_it_did():
+    db = FakeSupabase()
+    _run(db, _events(15), run_id=5)
+    for n in (1, 2, 3):
+        _quiet_run(db, n)
+    del _item(db)["figures"]["quiet_days"]           # as stored by editions up to 22 Dec 2026
+    _quiet_run(db, 4)
+    assert _item(db)["status"] == "open"
+    assert _item(db)["figures"]["quiet_days"] == ["2026-10-21", "2026-10-22", "2026-10-23", "2026-10-24"]
+    _quiet_run(db, 5)
+    assert _item(db)["status"] == "closed"
+
+
+def test_an_assessed_day_reports_its_night_pass_count():
+    summary = _run(FakeSupabase(), _events(15), times=("08:05", "13:59", "14:00", "18:45", "20:41"))
+    assert summary["night_pass"] == {"day": "2026-10-20", "from_hour_utc": 14, "hotspots": 3,
+                                     "same_track_day": "2026-10-04", "same_track_hotspots": None}
+    assert _run(FakeSupabase(), _events(15), times=("08:05",))["night_pass"] is None
 
 
 def test_closed_item_reopens():
