@@ -200,7 +200,9 @@ Arnab holds at red alert" (No. 25). Not
 "nothing in this report is above minor", but "A quiet day across India, with nothing above
 minor". Closed items say what happened, not that they left a list: "Gujarat's fires have
 stayed at seasonal levels for five days" (the days the closing rule
-needed: five since 17 Nov 2026, two before; read from the closing snapshot).
+needed: five since 17 Nov 2026, two before; read from the closing snapshot,
+from edition 188 as the number of days the pipeline counted, not the days on
+the calendar).
 
 ### Sources in the story
 A source's own alert is reported as theirs, in words: "Global disaster monitors give it

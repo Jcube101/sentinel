@@ -151,7 +151,8 @@ symbol (not linked, noindex).
   `fire_day_points`, cut at the fire items' `data_to`.
 - **Fields from later editions (plan P5-P7, cyclone winds):** air city positions and each
   fire state's national rank from edition 30; a cyclone's position from 30, and its latest
-  wind, peak, track and landfall from 32 (`wind.ts`). Older editions lack them, so every
+  wind, peak, track and landfall from 32 (`wind.ts`); the days a quiet fire state has
+  counted from 188. Older editions lack them, so every
   reader of these fields keeps a fallback (field names: docs/situation-report-plan.md,
   *Delivered by the pipeline session*).
 - **Every line rebuilds for past editions:** templates in `src/lib/desk/` (copy, notes,

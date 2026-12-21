@@ -343,15 +343,23 @@ describe('edition 84: a multiple of 2.55 is "about two and a half times", not "t
 })
 
 describe('a closed fire state says how long it stayed at seasonal levels', () => {
-  const closed = (quietSince: string | null) => {
+  const closed = (quietSince: string | null, figures: Record<string, unknown> = {}) => {
     const snap = snapshot({ state: 'Telangana', n: 5, level: 1, ratio: 0.5 })
     const [entry] = deskEntries([snap] as unknown as EditionData['snapshots'], new Map())
-    return closedLine({ ...entry, figures: { ...snap.figures, day: '2026-10-25', quiet_since: quietSince } })
+    return closedLine({ ...entry, figures: { ...snap.figures, day: '2026-10-25', quiet_since: quietSince, ...figures } })
   }
 
   it('five days under the 120 h rule, two under the old 48 h rule, two when the snapshot has no clock', () => {
     expect(closed('2026-10-21')).toBe('Fires in Telangana have stayed at seasonal levels for five days')
     expect(closed('2026-10-24')).toBe('Fires in Telangana have stayed at seasonal levels for two days')
     expect(closed(null)).toBe('Fires in Telangana have stayed at seasonal levels for two days')
+  })
+
+  // From edition 188 the pipeline lists the days it counted. A day FIRMS never delivered is not in the list.
+  it('counts the days in quiet_days, not the calendar: six days with a gap are five', () => {
+    const quiet_days = ['2026-12-17', '2026-12-18', '2026-12-19', '2026-12-20', '2026-12-22']   // no 21 Dec
+    expect(closed('2026-12-17', { day: '2026-12-22', quiet_days })).toBe(
+      'Fires in Telangana have stayed at seasonal levels for five days',
+    )
   })
 })

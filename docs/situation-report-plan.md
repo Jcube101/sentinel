@@ -559,6 +559,9 @@ writes the field; older rows have it null or missing, so keep the fallbacks for 
   11:30 IST)" (`notes.ts`, `positionAsOf`; Job, 30 Oct).
 - **Map page** (30 Oct, Job): the Layers rows, with their small symbols, are the key; the
   full explanation is a collapsed "How to read the map" under the map.
+- **Quiet days** (22 Dec, from edition 188): a closed fire state's "for N days"
+  (`copy.ts`, `quietDays`) is the length of `figures.quiet_days`; earlier editions, which
+  have no list, count the days from `quiet_since` to `day`, as their pipeline did.
 - **Cyclone winds and close** (30 Oct, from edition 32): `lib/desk/wind.ts`
   (`cycloneWind`) reads `wind_kmh`, and the peak from `peak_wind_kmh`, else
   `figures.severity`. The story says "winds of up to 102 km/h" and, when the peak was
@@ -580,10 +583,6 @@ reliability, the cyclone reopen path).
   (`figures.track`); the map draws only the storm's position.
 - **The map's activity-grid and vs-norm modes** (step 6): they need a simplified state
   outline file in `frontend/public`, credited.
-- **A closed fire state's "for N days"** (`copy.ts`, `quietDays`) counts calendar days from
-  `quiet_since` to `day`. Since 22 Dec 2026 the pipeline counts only assessed days, so after
-  a day FIRMS never delivered the line says one day more than the rule counted. Use
-  `figures.quiet_days.length` when it is there.
 - **District names on the fire dots:** `fire_day_points` keeps each point's state, not its
   district, so the dots' tooltips name the state only. Left off for now (Job, 29 Oct).
 - **Not yet seen live:**

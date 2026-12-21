@@ -466,13 +466,19 @@ function roundupCopy(e: DeskEntry, ctx: CopyContext): ItemCopy {
 }
 
 /**
- * How long a closed fire state stayed at seasonal levels, from its closing snapshot: the days from `quiet_since` to
- * the day assessed. The rule was two days until 17 Nov 2026, five after (close_after_hours 48, then 120); an older
+ * How long a closed fire state stayed at seasonal levels, from its closing snapshot: the number of days in
+ * `quiet_days`, the ones the pipeline counted towards closing it (a day FIRMS never delivered is not one). Editions
+ * before 188 have no list; their pipeline counted every day from `quiet_since` to the day assessed, so those are
+ * counted here. The rule was two days until 17 Nov 2026, five after (close_after_hours 48, then 120); an older
  * snapshot without the figures says two.
  */
 function quietDays(e: DeskEntry): string {
-  const { quiet_since: since, day } = e.figures
-  const n = typeof since === 'string' && typeof day === 'string' ? Math.round((Date.parse(day) - Date.parse(since)) / 86_400_000) + 1 : 2
+  const { quiet_days: days, quiet_since: since, day } = e.figures
+  const n = days
+    ? days.length
+    : since && day
+      ? Math.round((Date.parse(day) - Date.parse(since)) / 86_400_000) + 1
+      : 2
   return numberWord(n >= 2 ? n : 2)
 }
 
