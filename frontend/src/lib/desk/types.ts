@@ -106,6 +106,10 @@ export interface Figures {
   /** The newest FIRMS observation the fire stage had: the fire map keeps points first seen by then. */
   data_to?: string
   gdacs_wildfire?: unknown[]
+  /** The first day of an item's run below Level 2. */
+  quiet_since?: string | null
+  /** The days the pipeline has counted in that run, the ones it assessed (from edition 188). */
+  quiet_days?: string[] | null
   // air (air.py)
   source?: 'datagov' | 'openaq'
   approximate?: boolean
