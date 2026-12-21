@@ -527,10 +527,10 @@ writes the field; older rows have it null or missing, so keep the fallbacks for 
     `peak_wind_kmh`; crossed the coast = `landfall` not null, with the state from
     `landfall.state`. Otherwise use a plain closing line.
 
-- **Quiet days** (22 Dec 2026): on a fire item below Level 2, `figures.quiet_days`: the
+- **Quiet days** (22 Dec 2026, from edition 188, 02:30 IST): on a fire item below Level 2, `figures.quiet_days`: the
   complete days a run assessed it there (ISO dates, oldest first), and `quiet_since` is the
   first. The item closes on the number of these days, so a day FIRMS never delivered is not
-  in the list. Null on items at Level 2 or above and on earlier editions.
+  in the list. Null on items at Level 2 or above; earlier editions don't have the key.
 
 ### Used by the frontend (29 Oct 2026)
 
